@@ -15,7 +15,7 @@ PLOT_GEX = True  # Set to False to skip all GEX chart generation
 TRADING_MODE = "CONSERVATIVE"
 
 # --- GEX Order & Monitor Settings (Base) ---
-GEX_SEND_ORDERS = True            # Set to True to enable order execution
+GEX_SEND_ORDERS = False           # Set to True to enable order execution
 GEX_ORDER_DEVIATION = 5            # Price deviation allowed (points)
 GEX_MONITOR_INTERVAL = 5          # Spot price poll interval in seconds (faster for tighter trailing)
 GEX_MONITOR_ENABLED = False       # Set to True to start real-time GEX monitor after analysis
