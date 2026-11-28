@@ -84,6 +84,55 @@ Three things to know about this path:
 Run `python test_rtd_chain_loader.py` to check the reader against your own
 export.
 
+## Testing the CVD wall-defense states
+
+`GexWallCVD.mq5` now appends one row per classified closed bar to
+`gex_cvd_states.csv`, with the state and every input that produced it:
+
+```
+time;symbol;period_min;state;state_name;side;wall;flip;close;high;low;
+dist;dP;dC;thr;sp;atr;cvd;k;walls_date
+```
+
+Nothing in the indicator looks forward — it records the decision and its
+inputs. Forward returns are joined offline:
+
+```
+python cvd_state_analysis.py
+python cvd_state_analysis.py --horizons 1,3,6,12 --min-n 20
+```
+
+Three choices in that script matter more than the output:
+
+- **Episodes, not bars.** Price sitting in a wall zone for five bars logs five
+  rows, and they are nearly one observation. Only the first bar of each run is
+  counted; a run breaks on a change of state or side, or a gap of more than one
+  bar. Counting the bars instead is how a dead signal clears a significance
+  test.
+- **Signed by the state's own claim.** Each state predicts a direction —
+  ABSORB LONG expects up, TRAP LONG expects down — so returns are flipped to
+  that claim and a positive mean means the state was right, whichever way it
+  pointed.
+- **Permutation, not a t-test.** p comes from shuffling the state labels, which
+  assumes nothing about the return distribution. The script says how many
+  horizons it tested, because testing four and reporting the best one is not a
+  result.
+
+The headline comparison is ABSORB against NO_DEFENSE at the same walls. That is
+the claim worth falsifying: if a defended wall and an undefended one are
+followed by the same move, the classification is decoration.
+
+Expect this to take a while to be answerable. Wall touches with a strong CVD
+reading are rare — perhaps a handful a week — so a month of logging may
+still leave fewer than the ~20 episodes per state the script asks for before it
+stops flagging a row as noise. On zero data it says so and exits rather than
+printing a table.
+
+Logging is controlled by `InpLogStates` and `InpLogFile` on the indicator, and
+the log lands beside the walls file (`Common\Files` while `InpUseCommon` is
+true). The indicator remembers the newest row already written for that symbol
+and timeframe, so a recompile or a history reload does not duplicate rows.
+
 ## Net drift — what actually moved
 
 A wall at 174 yesterday and 180 today has not necessarily been rebuilt. Spot

@@ -3,3 +3,4 @@ __pycache__/
 logs/
 snapshots/
 drift_history.csv
+cvd_state_episodes.csv
