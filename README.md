@@ -84,6 +84,66 @@ Three things to know about this path:
 Run `python test_rtd_chain_loader.py` to check the reader against your own
 export.
 
+## Handing the levels to MT5
+
+`MQL5/Indicators/GexWallCVD.mq5` plots session CVD from aggressor-flagged ticks
+and, inside a band around each wall, classifies whether the wall is being
+defended — ABSORB / NO_DEFENSE / TRAP / BOUNCE. It needs the walls in a
+`key;value` file, and every run of the report publishes one:
+
+```
+Walls published for GexWallCVD.mq5 -> ...\Terminal\Common\Files\gex_walls.csv
+```
+
+```
+date;2026.11.28
+call_wall;180.00
+put_wall;172.00
+flip;159.19
+oi_call;180.00
+oi_put;160.00
+spot;173.81
+expiry;2026-12-04
+weight;open interest (RTD chain)
+```
+
+On the indicator, set **`InpWallsFile` = `gex_walls.csv`** and leave
+`InpUseCommon` true. The filename is deliberately not the indicator's own
+default of `walls.csv`, because something outside this project keeps gap data
+in that file; writing there would break it.
+
+Control it with `GEX_WRITE_WALLS` / `GEX_WALLS_OUT` in `constants.py`, or per
+run:
+
+```
+python daily_bova11_gex_report.py --oi-source rtd      # publishes OI-weighted walls
+python daily_bova11_gex_report.py --walls-out D:\levels.csv
+python daily_bova11_gex_report.py --no-walls
+```
+
+Whichever source you ran with is what gets published, and the `weight` key
+records which — so the chart's walls and the report always agree, and the file
+says why they are where they are.
+
+Four details of the indicator's contract that `walls_export` exists to respect:
+
+- **Levels stay in BOVA11 reais.** The indicator scales them to WIN itself,
+  using the live WIN/BOVA11 ratio. Do not pre-convert.
+- **`oi_call` / `oi_put` are strikes**, the heaviest call above spot and put
+  below it, not contract counts. They are drawn as price lines, so a count
+  there would land off the chart.
+- **`call_wall` and `put_wall` must both be positive.** `LoadWalls` returns
+  false otherwise, and then every bar classifies as `ST_NONE` while the CVD
+  line keeps plotting — it fails silently, which is why the writer refuses to
+  emit a zero.
+- **`date` gates the classification.** It is parsed with `StringToTime`, must be
+  `YYYY.MM.DD`, and bars before it are skipped. A future date switches the
+  states off.
+
+In the Strategy Tester, generated ticks carry no aggressor flags, so the
+classifier falls back to the tick rule. Treat the wall-defense states as a
+live-session signal.
+
 ## Requirements
 
 **Python 3.10** (64-bit) — required by MetaTrader 5. The MT5 Python integration only supports the **64-bit** build. Install it from [python.org](https://www.python.org/downloads/release/python-3100/) and make sure "Add Python to PATH" is checked.

@@ -21,7 +21,9 @@ except ImportError as exc:
 import b3_options_loader
 import get_b3_data
 import rtd_chain_loader
-from constants import GEX_OI_SOURCE, GEX_RTD_CHAIN_PATH
+import walls_export
+from constants import (GEX_OI_SOURCE, GEX_RTD_CHAIN_PATH,
+                       GEX_WRITE_WALLS, GEX_WALLS_OUT)
 from gex_utils import compute_weekly_walls, find_gamma_flip
 from gex_zones import select_significant_zones as _select_significant_zones
 from mt5_connector import MT5Connector
@@ -198,10 +200,17 @@ def _compute_report(spot: float, oi_source: str = None, chain_path: str = None) 
     peak_strike = float(combined.loc[peak_idx, "Strike"])
     peak_gex = float(combined.loc[peak_idx, "GEX_customer"])
 
+    # Peak-size strikes, which the MT5 indicator draws as their own lines.
+    oi_call_strike, oi_put_strike = walls_export.peak_size_strikes(df, spot)
+    nearest_expiry = weekly[0]["friday_str"] if weekly else None
+
     return {
         "oi_mode": oi_mode,
         "weight_label": weight_label,
         "iv_label": iv_label,
+        "oi_call_strike": oi_call_strike,
+        "oi_put_strike": oi_put_strike,
+        "nearest_expiry": nearest_expiry,
         "spot": float(spot),
         "chain_rows": int(len(df)),
         "call_wall": call_wall,
@@ -324,9 +333,42 @@ def _print_report(report: dict) -> None:
         print("NONE")
 
 
+def _publish_walls(report: dict, opts: dict) -> None:
+    """Write the levels where GexWallCVD.mq5 reads them.
+
+    Never fatal: the report has already printed by this point, and a failed
+    hand-off to the chart should not look like a failed analysis.
+    """
+    if opts.get("no_walls") or not (opts.get("walls_out") or GEX_WRITE_WALLS):
+        return
+    path = opts.get("walls_out") or GEX_WALLS_OUT
+    try:
+        written = walls_export.write_walls_file(
+            path,
+            call_wall=report["call_wall"],
+            put_wall=report["put_wall"],
+            flip=report["gamma_flip"],
+            oi_call=report.get("oi_call_strike"),
+            oi_put=report.get("oi_put_strike"),
+            spot=report["spot"],
+            expiry=report.get("nearest_expiry"),
+            weight=report.get("weight_label"),
+        )
+    except ValueError as exc:
+        logger.warning(f"Walls file not written: {exc}")
+        return
+    except OSError as exc:
+        logger.warning(f"Walls file not written to {path}: {exc}")
+        return
+    logger.info(f"Walls published for GexWallCVD.mq5 -> {written}")
+    logger.info("   (set the indicator's InpWallsFile to "
+                f"'{os.path.basename(written)}', InpUseCommon = true)")
+
+
 def _parse_args(argv) -> dict:
     """``--oi-source b3|rtd`` and ``--chain <path>`` override constants.py."""
-    opts = {"oi_source": None, "chain_path": None}
+    opts = {"oi_source": None, "chain_path": None,
+            "walls_out": None, "no_walls": False}
     i = 0
     while i < len(argv):
         arg = argv[i]
@@ -341,9 +383,18 @@ def _parse_args(argv) -> dict:
             opts["chain_path"] = argv[i + 1]
             i += 2
             continue
+        if arg in ("--walls-out", "--walls_out") and i + 1 < len(argv):
+            opts["walls_out"] = argv[i + 1]
+            i += 2
+            continue
+        if arg == "--no-walls":
+            opts["no_walls"] = True
+            i += 1
+            continue
         if arg in ("-h", "--help"):
             print("usage: daily_bova11_gex_report.py "
-                  "[--oi-source b3|rtd] [--chain <csv>]")
+                  "[--oi-source b3|rtd] [--chain <csv>] "
+                  "[--walls-out <csv> | --no-walls]")
             raise SystemExit(0)
         logger.warning(f"ignoring unknown argument: {arg}")
         i += 1
@@ -361,6 +412,7 @@ def main(argv=None) -> None:
 
         report = _compute_report(spot, opts["oi_source"], opts["chain_path"])
         _print_report(report)
+        _publish_walls(report, opts)
     except Exception as e:
         logger.exception(f"[FATAL ERROR] {e}")
     finally:

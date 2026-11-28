@@ -82,3 +82,13 @@ GEX_OI_SOURCE = "B3_HISTORY"
 GEX_RTD_CHAIN_PATH = os.path.join(
     os.environ.get("APPDATA", ""), "MetaQuotes", "Terminal", "Common",
     "Files", "bova11_options_chain.csv")
+
+# --- Walls export for the MT5 indicator ------------------------------------
+# After each run, publish the levels where Indicators/GexWallCVD.mq5 can read
+# them, so its CVD wall-defense classification runs against current walls.
+# The filename is deliberately NOT walls.csv: something outside this project
+# keeps gap data there. Set the indicator's InpWallsFile to gex_walls.csv.
+GEX_WRITE_WALLS = True
+GEX_WALLS_OUT = os.path.join(
+    os.environ.get("APPDATA", ""), "MetaQuotes", "Terminal", "Common",
+    "Files", "gex_walls.csv")
