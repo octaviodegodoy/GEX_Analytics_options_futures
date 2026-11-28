@@ -92,3 +92,9 @@ GEX_WRITE_WALLS = True
 GEX_WALLS_OUT = os.path.join(
     os.environ.get("APPDATA", ""), "MetaQuotes", "Terminal", "Common",
     "Files", "gex_walls.csv")
+
+# --- Net drift -------------------------------------------------------------
+# Each run stores its legs under snapshots/ so the next one can measure how the
+# structure moved, split into OI-driven / mechanical (spot + time) / IV-driven.
+# Needs two sessions of the same size source before it reports anything.
+GEX_WRITE_SNAPSHOT = True

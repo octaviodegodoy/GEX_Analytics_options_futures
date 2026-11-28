@@ -1,3 +1,5 @@
 __pycache__/
 .b3_cache/
 logs/
+snapshots/
+drift_history.csv

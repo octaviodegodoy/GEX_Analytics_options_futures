@@ -84,6 +84,60 @@ Three things to know about this path:
 Run `python test_rtd_chain_loader.py` to check the reader against your own
 export.
 
+## Net drift — what actually moved
+
+A wall at 174 yesterday and 180 today has not necessarily been rebuilt. Spot
+moved, a session came off T, and the vol surface shifted; any of those slide the
+gamma profile without a contract changing hands. Reading repositioning into that
+is the easy mistake, so each run stores its legs under `snapshots/` and the next
+run re-prices the same structure with one input changed at a time:
+
+| term | what is held, what is changed |
+|---|---|
+| `oi_driven_pct` | **today's OI**, yesterday's spot/T/IV — real repositioning |
+| `mechanical_pct` | yesterday's OI, **today's spot and T** — the frame moved |
+| `iv_driven_pct` | yesterday's OI and spot/T, **today's IV** — the surface moved |
+| `d_centroid_pct` | all of it, the total move of the |GEX|-weighted centroid |
+
+Output, on real 12-04 legs against a previous session:
+
+```
+NET DRIFT 2026-11-27 -> 2026-11-28
+  2026-12-04 | spot 171.81->173.81 | DTE 5->4 | walls +6.00/+2.00 flip +1.42
+     centroid +0.654%  =  OI +0.265%  |  mechanical +0.404%  |  IV +0.000%
+     |  interaction -0.015%   (90 legs in both)
+```
+
+The call wall appears to have jumped six points. Under a third of the centroid's
+move is anyone repositioning — most of it is spot being two points higher with a
+day less to run. That is the whole reason to compute this.
+
+`interaction` is the gap between the three one-at-a-time terms and the total.
+Gamma is non-linear in spot, T and IV, so they do not add exactly; the remainder
+is reported rather than hidden, and a large one means the causes are entangled
+and the split should not be read too literally.
+
+Two comparisons are only made between snapshots of the **same expiry** and the
+**same size source**. Holding a volume-weighted profile against an OI-weighted
+one would show a huge fake "OI-driven" move on the day you switched sources.
+
+History accumulates in `drift_history.csv`, one row per expiry per session pair.
+`snapshots/` also archives the raw export it was built from, which is the format
+`Scripts/gex_plot.py` reads, so that plotting front-end can work off the same
+history. Both paths are ignored by git — they are local research data.
+
+```
+python daily_bova11_gex_report.py --oi-source rtd   # snapshot + drift, if a prior one exists
+python daily_bova11_gex_report.py --no-snapshot     # skip it
+python gex_drift.py                                 # recompute the history and print the latest
+```
+
+The first run on a given source says so rather than inventing a baseline:
+
+```
+NET DRIFT: needs a second session's snapshot -- none comparable yet
+```
+
 ## Handing the levels to MT5
 
 `MQL5/Indicators/GexWallCVD.mq5` plots session CVD from aggressor-flagged ticks

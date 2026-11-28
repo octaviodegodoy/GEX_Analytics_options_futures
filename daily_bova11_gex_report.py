@@ -22,8 +22,9 @@ import b3_options_loader
 import get_b3_data
 import rtd_chain_loader
 import walls_export
+import gex_drift
 from constants import (GEX_OI_SOURCE, GEX_RTD_CHAIN_PATH,
-                       GEX_WRITE_WALLS, GEX_WALLS_OUT)
+                       GEX_WRITE_WALLS, GEX_WALLS_OUT, GEX_WRITE_SNAPSHOT)
 from gex_utils import compute_weekly_walls, find_gamma_flip
 from gex_zones import select_significant_zones as _select_significant_zones
 from mt5_connector import MT5Connector
@@ -211,6 +212,8 @@ def _compute_report(spot: float, oi_source: str = None, chain_path: str = None) 
         "oi_call_strike": oi_call_strike,
         "oi_put_strike": oi_put_strike,
         "nearest_expiry": nearest_expiry,
+        "legs": df,
+        "chain_path": chain_path if oi_mode == "RTD_CSV" else None,
         "spot": float(spot),
         "chain_rows": int(len(df)),
         "call_wall": call_wall,
@@ -333,6 +336,30 @@ def _print_report(report: dict) -> None:
         print("NONE")
 
 
+def _record_drift(report: dict, opts: dict) -> None:
+    """Store this session's legs, then report the move since the last one.
+
+    Never fatal, for the same reason as the walls hand-off: the analysis has
+    already printed.
+    """
+    if opts.get("no_snapshot") or not GEX_WRITE_SNAPSHOT:
+        return
+    legs = report.get("legs")
+    if legs is None or legs.empty:
+        return
+    try:
+        path = gex_drift.write_snapshot(
+            legs, report["spot"], report["oi_mode"],
+            weight_label=report.get("weight_label"),
+            chain_path=report.get("chain_path"))
+        logger.info(f"Snapshot stored -> {path}")
+        hist = gex_drift.update_history()
+        for line in gex_drift.format_latest(hist):
+            logger.info(line)
+    except Exception as exc:                      # noqa: BLE001 - never fatal
+        logger.warning(f"Drift not recorded: {exc}")
+
+
 def _publish_walls(report: dict, opts: dict) -> None:
     """Write the levels where GexWallCVD.mq5 reads them.
 
@@ -368,7 +395,7 @@ def _publish_walls(report: dict, opts: dict) -> None:
 def _parse_args(argv) -> dict:
     """``--oi-source b3|rtd`` and ``--chain <path>`` override constants.py."""
     opts = {"oi_source": None, "chain_path": None,
-            "walls_out": None, "no_walls": False}
+            "walls_out": None, "no_walls": False, "no_snapshot": False}
     i = 0
     while i < len(argv):
         arg = argv[i]
@@ -391,10 +418,14 @@ def _parse_args(argv) -> dict:
             opts["no_walls"] = True
             i += 1
             continue
+        if arg == "--no-snapshot":
+            opts["no_snapshot"] = True
+            i += 1
+            continue
         if arg in ("-h", "--help"):
             print("usage: daily_bova11_gex_report.py "
                   "[--oi-source b3|rtd] [--chain <csv>] "
-                  "[--walls-out <csv> | --no-walls]")
+                  "[--walls-out <csv> | --no-walls] [--no-snapshot]")
             raise SystemExit(0)
         logger.warning(f"ignoring unknown argument: {arg}")
         i += 1
@@ -413,6 +444,7 @@ def main(argv=None) -> None:
         report = _compute_report(spot, opts["oi_source"], opts["chain_path"])
         _print_report(report)
         _publish_walls(report, opts)
+        _record_drift(report, opts)
     except Exception as e:
         logger.exception(f"[FATAL ERROR] {e}")
     finally:
