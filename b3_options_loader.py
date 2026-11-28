@@ -34,7 +34,86 @@ if PARENT_DIR not in sys.path:
 from get_b3_data import fetch_b3_historical_file, search_b3_historical_file
 
 
-def _apply_oi_override(df, oi_override):
+def _build_price_map(oi_override):
+    """``{TICKER: mid}`` for legs the override quotes on both sides, else empty."""
+    if oi_override is None or oi_override.empty or 'mid' not in oi_override.columns:
+        return {}
+    ov = oi_override[['ticker', 'mid']].dropna()
+    ov = ov[ov['mid'] > 0]
+    if ov.empty:
+        return {}
+    return {str(t).strip().upper(): float(m)
+            for t, m in zip(ov['ticker'], ov['mid'])}
+
+
+def _synthesize_unmatched_legs(df, oi_override, spot, missing_tickers):
+    """Build rows for export legs COTAHIST never saw, when they can be priced.
+
+    COTAHIST only lists options that traded, so a strike with open interest but
+    no trade on the previous session is absent from the chain and would be
+    dropped. If the export quotes such a leg we can price it ourselves -- but
+    only the export's strike and side are known, not its expiry, so this is
+    limited to the case where every matched leg shares ONE expiration and that
+    date can be carried over. Legs with no live mid stay dropped: without a
+    price there is no IV.
+
+    Returns a DataFrame of new rows (possibly empty).
+    """
+    if not missing_tickers:
+        return pd.DataFrame()
+    expiries = pd.to_datetime(pd.Series(df['Expiration'])).dt.normalize().unique()
+    if len(expiries) != 1:
+        print(f"   [i] {len(missing_tickers)} unmatched leg(s) left out: the chain "
+              f"spans {len(expiries)} expiries, so theirs cannot be inferred")
+        return pd.DataFrame()
+
+    price_map = _build_price_map(oi_override)
+    ov = oi_override.copy()
+    ov['_key'] = ov['ticker'].astype(str).str.strip().str.upper()
+    ov = ov[ov['_key'].isin(missing_tickers)]
+    ov = ov[ov['_key'].map(lambda k: np.isfinite(price_map.get(k, float('nan'))))]
+    if ov.empty:
+        print(f"   [i] {len(missing_tickers)} unmatched leg(s) left out: no live "
+              f"two-sided quote, so no price to invert IV from")
+        return pd.DataFrame()
+
+    exp_date = pd.Timestamp(expiries[0]).to_pydatetime()
+    dte = max(int(np.busday_count(datetime.now().date(), exp_date.date())), 0)
+    T = max(dte / 252.0, 1 / 252)
+    r = get_rate_for_date(exp_date)
+
+    rows = []
+    for _, leg in ov.iterrows():
+        strike = float(leg['strike'])
+        opt_type = str(leg['type']).upper()
+        px = price_map[leg['_key']]
+        if strike <= 0 or px <= 0:
+            continue
+        iv = implied_vol(px, spot, strike, T, r, opt_type.lower())
+        rows.append({
+            'Ticker': leg['ticker'],
+            'Tipo': opt_type,
+            'Strike': strike,
+            'Ultimo': px,
+            'Price_src': 'rtd_mid',
+            'IV': iv,
+            'Delta': bs_delta(spot, strike, T, r, iv, opt_type.lower()),
+            'Gamma': bs_gamma(spot, strike, T, r, iv),
+            'Tit.': float(leg['oi']),
+            'Tit_b3_qty': 0.0,
+            'VolFin': float(leg.get('volume', 0.0) or 0.0),
+            'DTE': dte,
+            'Expiration': pd.Timestamp(exp_date),
+        })
+    out = pd.DataFrame(rows)
+    if not out.empty:
+        print(f"   [+] Recovered {len(out)} leg(s) absent from COTAHIST by pricing "
+              f"them off the chain's own book "
+              f"({format(out['Tit.'].sum(), ',.0f')} OI)")
+    return out
+
+
+def _apply_oi_override(df, oi_override, spot=None):
     """Replace the traded-quantity weight in ``Tit.`` with real open interest.
 
     *oi_override* is a DataFrame of ``ticker, oi`` (as produced by
@@ -81,6 +160,12 @@ def _apply_oi_override(df, oi_override):
     if dropped_exp:
         print(f"   Dropped {len(dropped_exp)} uncovered expiry(ies): "
               f"{', '.join(pd.Timestamp(d).strftime('%Y-%m-%d') for d in dropped_exp)}")
+
+    extra = _synthesize_unmatched_legs(df, oi_override, spot,
+                                       set(unmatched_override))
+    if not extra.empty:
+        df = pd.concat([df, extra], ignore_index=True, sort=False)
+
     print(f"   GEX weight is now TRUE OPEN INTEREST for {len(df)} legs")
     return df, 'rtd_csv'
 
@@ -142,7 +227,14 @@ def load_b3_options_data(underlying, spot, date=None, oi_override=None):
     options['DTE'] = parsed.apply(lambda x: x[1])
     options['Expiration'] = parsed.apply(lambda x: x[2])
 
-    ivs, gammas, deltas, rates = [], [], [], []
+    # A live mid from the override's own book beats B3's previous close: COTAHIST
+    # is only published after the session, so its prices are always D-1.
+    price_map = _build_price_map(oi_override)
+    if price_map:
+        print(f"[*] Live mids available for {len(price_map)} leg(s) from the "
+              f"external chain -- IV will come from those, not from D-1 closes")
+
+    ivs, gammas, deltas, rates, prices, price_srcs = [], [], [], [], [], []
     for _, row in options.iterrows():
         opt_type = row['Tipo'].lower()
         strike = float(row['strike'])
@@ -153,9 +245,16 @@ def load_b3_options_data(underlying, spot, date=None, oi_override=None):
         # Per-expiry rate from DI1 spline (falls back to flat SELIC)
         r = get_rate_for_date(exp_date)
 
+        # Price for the IV inversion: live mid if the chain quoted one, else close
+        mid = price_map.get(str(row['ticker']).strip().upper(), float('nan'))
+        if np.isfinite(mid) and mid > 0:
+            px, px_src = float(mid), 'rtd_mid'
+        else:
+            px, px_src = close, 'b3_close'
+
         # Implied vol from market price
-        if close > 0 and strike > 0:
-            iv = implied_vol(close, spot, strike, T, r, opt_type)
+        if px > 0 and strike > 0:
+            iv = implied_vol(px, spot, strike, T, r, opt_type)
         else:
             iv = 0.30
 
@@ -163,12 +262,15 @@ def load_b3_options_data(underlying, spot, date=None, oi_override=None):
         deltas.append(bs_delta(spot, strike, T, r, iv, opt_type))
         ivs.append(iv)  # stored as decimal
         rates.append(r)
+        prices.append(px)
+        price_srcs.append(px_src)
 
     df = pd.DataFrame({
         'Ticker': options['ticker'].values,
         'Tipo': options['Tipo'].values,
         'Strike': options['strike'].values.astype(float),
-        'Ultimo': options['close'].values.astype(float),
+        'Ultimo': np.array(prices, dtype=float),
+        'Price_src': np.array(price_srcs),
         'IV': np.array(ivs),
         'Delta': np.array(deltas),
         'Gamma': np.array(gammas),
@@ -183,7 +285,7 @@ def load_b3_options_data(underlying, spot, date=None, oi_override=None):
     oi_source = 'b3_history'
     print("[*] Size source: B3_HISTORY traded quantity (QUATOT) -- COTAHIST carries no open interest")
     if oi_override is not None and not oi_override.empty:
-        df, oi_source = _apply_oi_override(df, oi_override)
+        df, oi_source = _apply_oi_override(df, oi_override, spot)
         if df.empty:
             print("   [X] OI override left an empty chain")
             return df

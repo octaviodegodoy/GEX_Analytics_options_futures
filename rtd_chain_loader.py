@@ -150,6 +150,9 @@ def parse_rtd_chain(filepath: str, verbose: bool = True) -> pd.DataFrame:
     Returns one row per option leg with columns:
         ticker, type (CALL/PUT), strike, oi, oi_half_step,
         oi_low_precision, volume, bid, ask, oi_source
+
+    Bid/ask are passed through for callers that want to invert implied vol
+    from a live book rather than from B3's previous close.
     Empty DataFrame if the file is missing or unreadable.
     """
     cols = ["ticker", "type", "strike", "oi", "oi_half_step",
@@ -243,12 +246,21 @@ def parse_rtd_chain(filepath: str, verbose: bool = True) -> pd.DataFrame:
 
 
 def rtd_chain_as_external_oi(filepath: str, verbose: bool = True) -> pd.DataFrame:
-    """Parse an RTD chain into the ``ticker, oi`` shape ``load_external_oi`` returns."""
+    """Parse an RTD chain into the shape ``load_external_oi`` returns.
+
+    Adds ``mid``, the midpoint where both sides are quoted and NaN otherwise,
+    so an intraday export can price its own legs.
+    """
     df = parse_rtd_chain(filepath, verbose=verbose)
     if df.empty:
         return pd.DataFrame(columns=["ticker", "oi", "strike", "type", "oi_source"])
-    out = df[["ticker", "oi", "strike", "type", "oi_source"]].copy()
+    out = df[["ticker", "oi", "strike", "type", "volume", "bid", "ask",
+              "oi_source"]].copy()
     out = out[out["oi"].notna()]
+    # Mid price, only where BOTH sides are quoted. A one-sided or empty book
+    # gives no usable mid, and a captured-after-hours export has neither.
+    both = (out["bid"] > 0) & (out["ask"] > 0) & out["bid"].notna() & out["ask"].notna()
+    out["mid"] = np.where(both, (out["bid"] + out["ask"]) / 2.0, np.nan)
     return out.reset_index(drop=True)
 
 

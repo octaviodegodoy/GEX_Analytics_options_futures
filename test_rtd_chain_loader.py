@@ -86,5 +86,57 @@ check("low-precision flagged on 180C",
 check("low-precision NOT flagged on 145C (exact 250)",
       bool(chain.loc[chain.ticker == "BOVAL145W1", "oi_low_precision"].iloc[0]), False)
 
+print("\n8. live quotes -> mid, and only when both sides are there")
+two_sided = os.path.join(tmp, "chain_live.csv")
+with open(two_sided, "w", encoding="latin-1") as fh:
+    fh.write("Ativo;Volume;C. Abertos;Bid;Ask;Strike;Bid;Ask;C. Abertos;Volume;Ativo\n")
+    # 174: both sides quoted on the call, both on the put
+    fh.write("BOVAL174W1;3.84M;4M;2.94;3.06;174.00;2.32;2.42;318k;679.43k;BOVAX174W1\n")
+    # 176: call quoted one-sided (no ask), put not quoted at all
+    fh.write("BOVAL176W1;592.22k;463k;1.80;0.00;176.00;0.00;0.00;25k;627.52k;BOVAX176W1\n")
+live = rtd_chain_as_external_oi(two_sided, verbose=False)
+mids = dict(zip(live.ticker, live["mid"]))
+check("two-sided call -> mid", mids["BOVAL174W1"], 3.0)
+check("two-sided put -> mid", mids["BOVAX174W1"], 2.37)
+check("one-sided call -> no mid", bool(np.isnan(mids["BOVAL176W1"])), True)
+check("unquoted put -> no mid", bool(np.isnan(mids["BOVAX176W1"])), True)
+
+print("\n9. _build_price_map only offers legs with a usable mid")
+import b3_options_loader as b3l
+pm = b3l._build_price_map(live)
+check("price map size", len(pm), 2)
+check("price map keyed upper-case", pm.get("BOVAL174W1"), 3.0)
+check("after-hours chain -> empty price map",
+      len(b3l._build_price_map(rtd_chain_as_external_oi(RTD, verbose=False))), 0)
+check("no override -> empty price map", len(b3l._build_price_map(None)), 0)
+
+print("\n10. recovery of COTAHIST-absent legs is guarded")
+import pandas as pd
+base = pd.DataFrame({
+    "Ticker": ["BOVAL174W1"], "Tipo": ["CALL"], "Strike": [174.0],
+    "Ultimo": [3.0], "Price_src": ["rtd_mid"], "IV": [0.30], "Delta": [0.5],
+    "Gamma": [0.1], "Tit.": [4e6], "VolFin": [0.0], "DTE": [4],
+    "Expiration": [pd.Timestamp("2026-12-04")],
+})
+# BOVAX174W1 is in the chain above and absent from `base` -> recoverable
+got = b3l._synthesize_unmatched_legs(base, live, 173.81, {"BOVAX174W1"})
+check("quoted missing leg recovered", len(got), 1)
+if len(got):
+    check("recovered leg priced from the book", float(got["Ultimo"].iloc[0]), 2.37)
+    check("recovered leg marked rtd_mid", got["Price_src"].iloc[0], "rtd_mid")
+    check("recovered leg carries its OI", float(got["Tit."].iloc[0]), 318000.0)
+    check("recovered leg has no B3 quantity", float(got["Tit_b3_qty"].iloc[0]), 0.0)
+# unquoted leg cannot be priced -> stays out
+check("unquoted missing leg NOT recovered",
+      len(b3l._synthesize_unmatched_legs(base, live, 173.81, {"BOVAX176W1"})), 0)
+# ambiguous expiry -> refuse to guess
+two_exp = pd.concat([base, base.assign(Ticker="BOVAL180X1",
+                                       Expiration=pd.Timestamp("2026-12-11"))],
+                    ignore_index=True)
+check("two expiries -> no recovery",
+      len(b3l._synthesize_unmatched_legs(two_exp, live, 173.81, {"BOVAX174W1"})), 0)
+check("nothing missing -> no recovery",
+      len(b3l._synthesize_unmatched_legs(base, live, 173.81, set())), 0)
+
 print("\n" + ("ALL PASS" if not fails else "FAILURES: " + ", ".join(fails)))
 sys.exit(1 if fails else 0)

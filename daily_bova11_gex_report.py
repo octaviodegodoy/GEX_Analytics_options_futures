@@ -117,6 +117,19 @@ def _compute_report(spot: float, oi_source: str = None, chain_path: str = None) 
                     else "contracts TRADED (COTAHIST QUATOT)")
     size_noun = "open interest" if oi_mode == "RTD_CSV" else "traded quantity"
 
+    # Which prices the implied vols were inverted from. A live two-sided book
+    # in the external chain is today's; a COTAHIST close is the prior session's.
+    _src = (df["Price_src"].value_counts().to_dict()
+            if "Price_src" in df.columns else {})
+    _live, _stale = int(_src.get("rtd_mid", 0)), int(_src.get("b3_close", 0))
+    if _live and _stale:
+        iv_label = (f"{_live} leg(s) from the chain's live mid, "
+                    f"{_stale} from B3's previous close")
+    elif _live:
+        iv_label = f"all {_live} leg(s) from the chain's live mid"
+    else:
+        iv_label = f"all {_stale} leg(s) from B3's previous close (D-1)"
+
     if df.empty:
         logger.error(f"No BOVA11 options data returned for mode {oi_mode}")
         raise RuntimeError(f"No BOVA11 options data returned for mode {oi_mode}")
@@ -188,6 +201,7 @@ def _compute_report(spot: float, oi_source: str = None, chain_path: str = None) 
     return {
         "oi_mode": oi_mode,
         "weight_label": weight_label,
+        "iv_label": iv_label,
         "spot": float(spot),
         "chain_rows": int(len(df)),
         "call_wall": call_wall,
@@ -223,6 +237,8 @@ def _print_report(report: dict) -> None:
     logger.info(f"{'=' * 90}")
     logger.info(f"BOVA11 DAILY GEX REPORT -- {report['oi_mode']}")
     logger.info(f"GEX weighted by {report.get('weight_label', 'contracts TRADED (COTAHIST QUATOT)')}")
+    if report.get("iv_label"):
+        logger.info(f"Implied vol from {report['iv_label']}")
     logger.info(f"{'=' * 90}")
     logger.info(f"Spot           : {_fmt_num(report['spot'])}")
     logger.info(f"Chain Rows     : {report['chain_rows']}")

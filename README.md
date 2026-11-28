@@ -62,9 +62,20 @@ Three things to know about this path:
   actually covers, and uncovered expiries are dropped rather than silently
   falling back to traded volume for them. One export of one weekly gives a
   one-expiry profile, and the run prints which expiries survived.
-- **Legs absent from COTAHIST are dropped.** Implied vol is still inverted from
-  B3 closing prices, so a strike that never traded has no IV and cannot be
-  priced. The run reports how many were dropped.
+- **Implied vol comes from the freshest price available, per leg.** Where the
+  export quotes both sides, IV is inverted from that mid; otherwise it falls
+  back to B3's previous close. Every run says which, e.g. `Implied vol from 87
+  leg(s) from the chain's live mid, 3 from B3's previous close`. This matters
+  because the export can be refreshed during the session while COTAHIST cannot
+  — an after-hours export has no quotes at all, so those runs are fresh
+  positioning on a D-1 vol surface.
+- **Legs absent from COTAHIST are recovered only if the export quotes them.**
+  COTAHIST lists only options that traded, so a strike with open interest but
+  no trade is missing from it. With a live two-sided quote such a leg can be
+  priced from the export itself and is added back; with no quote there is no
+  IV and it stays out. Recovery also requires every matched leg to share one
+  expiry, since the export does not carry expiration dates and a multi-expiry
+  chain gives nothing to carry over. The run reports which case applied.
 - **The export rounds large figures.** `k`/`M` suffixes mean an OI printed as
   `6M` is only known to +/- 500,000. The reader records that half-step per leg
   and lists every value whose rounding exceeds 1%, because a rounded strike
