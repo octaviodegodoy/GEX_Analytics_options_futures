@@ -122,6 +122,46 @@ The headline comparison is ABSORB against NO_DEFENSE at the same walls. That is
 the claim worth falsifying: if a defended wall and an undefended one are
 followed by the same move, the classification is decoration.
 
+### Stratifying by net drift
+
+The two halves meet here. Each logged bar carries the `walls_date` and
+`walls_expiry` of the walls file the indicator was reading, and `drift_history`
+carries the decomposition for that same date and expiry — so every episode can
+be labelled with how its walls came to be where they were:
+
+| bucket | meaning |
+|---|---|
+| `oi_led` | most of that session's structural move was real repositioning |
+| `mechanical_led` | the walls mostly slid because spot and time moved |
+| `no_drift` | no comparable snapshot — kept and labelled, never dropped |
+
+The split is by the OI share of the move,
+`|oi_driven| / (|oi_driven| + |mechanical| + |iv_driven|)`, cut at
+`--oi-share-threshold` (0.5 by default; the run prints the observed min, median
+and max so the cut can be judged rather than assumed).
+
+Then the question the whole pipeline exists to answer:
+
+```
+ABSORB: oi_led vs mechanical_led
+ horizon  n_oi_led  n_mechanical_led  oi_led_mean  mechanical_led_mean  difference  p_permutation
+```
+
+If ABSORB pays better when the walls were genuinely repositioned, drift is a
+real conviction filter and worth sizing on. If the two buckets look the same,
+drift is interesting but not tradeable and CVD stands alone. Either answer is
+worth having, and neither is available by reasoning about dealer hedging.
+
+Matching is on date *and* expiry, so an episode is scored against the drift of
+exactly the structure it was judging. A log written before `walls_expiry`
+existed falls back to the nearest expiry measured that day, which is what the
+walls describe.
+
+One warning the script repeats: splitting already-rare wall touches into drift
+buckets compounds the sample problem. Each cell needs its own ~20 episodes, not
+20 between them, so realistically this table is a quarter away from saying
+anything — and it may never reach significance even if the effect is real.
+
 Expect this to take a while to be answerable. Wall touches with a strong CVD
 reading are rare — perhaps a handful a week — so a month of logging may
 still leave fewer than the ~20 episodes per state the script asks for before it

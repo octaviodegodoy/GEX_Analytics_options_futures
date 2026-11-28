@@ -58,7 +58,7 @@ def read_log(path=None) -> pd.DataFrame:
     path = path or DEFAULT_LOG
     cols = ["time", "symbol", "period_min", "state", "state_name", "side", "wall",
             "flip", "close", "high", "low", "dist", "dP", "dC", "thr", "sp",
-            "atr", "cvd", "k", "walls_date"]
+            "atr", "cvd", "k", "walls_date", "walls_expiry"]
     if not os.path.exists(path):
         print(f"[i] no state log at {path}")
         print("    Attach GexWallCVD to a chart with InpLogStates = true and let "
@@ -72,6 +72,12 @@ def read_log(path=None) -> pd.DataFrame:
     df = df.dropna(subset=["time"]).sort_values("time").reset_index(drop=True)
     for c in ("state", "period_min"):
         df[c] = pd.to_numeric(df[c], errors="coerce").astype("Int64")
+    # walls_date is written by MQL as YYYY.MM.DD; drift_history uses YYYY-MM-DD.
+    if "walls_date" in df.columns:
+        df["walls_day"] = pd.to_datetime(df["walls_date"].astype(str).str.replace(".", "-", regex=False),
+                                         errors="coerce").dt.date
+    if "walls_expiry" not in df.columns:
+        df["walls_expiry"] = "-"      # logs written before the expiry was carried
     return df
 
 
@@ -154,6 +160,125 @@ def forward_returns(eps: pd.DataFrame, bars_for, horizons) -> pd.DataFrame:
     return eps
 
 
+# --------------------------------------------------------------- drift join
+DEFAULT_DRIFT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "drift_history.csv")
+
+DRIFT_COLS = ["d_centroid_pct", "oi_driven_pct", "mechanical_pct",
+              "iv_driven_pct", "residual_pct", "spot_from", "spot_to"]
+
+
+def read_drift_history(path=None) -> pd.DataFrame:
+    """Load drift_history.csv, or an empty frame when there is none yet."""
+    path = path or DEFAULT_DRIFT
+    if not os.path.exists(path):
+        print(f"[i] no drift history at {path}")
+        print("    Run the report on two separate sessions first.")
+        return pd.DataFrame()
+    h = pd.read_csv(path)
+    if h.empty:
+        return h
+    h["walls_day"] = pd.to_datetime(h["to_date"], errors="coerce").dt.date
+    return h
+
+
+def join_drift(eps: pd.DataFrame, hist: pd.DataFrame,
+               oi_share_threshold: float = 0.5) -> pd.DataFrame:
+    """Attach each episode's drift decomposition and a bucket label.
+
+    Matching is by the walls' own date and expiry, both of which the indicator
+    copies out of the walls file it was reading -- so an episode is scored
+    against the drift of exactly the structure it was judging, not whatever
+    else happened to be measured that day.
+
+    Episodes with no matching drift row (the first session of a source, or a
+    day the report did not run) are kept and labelled ``no_drift``, because
+    dropping them would quietly bias the comparison toward days that happen to
+    have history.
+    """
+    eps = eps.copy()
+    for c in DRIFT_COLS:
+        eps[c] = np.nan
+    eps["drift_bucket"] = "no_drift"
+    eps["oi_share"] = np.nan
+    if eps.empty or hist is None or hist.empty:
+        return eps
+
+    exact = {}
+    by_day = {}
+    for _, r in hist.iterrows():
+        exact[(r["walls_day"], str(r.get("expiry", "")))] = r
+        by_day.setdefault(r["walls_day"], []).append(r)
+
+    matched = 0
+    for idx, e in eps.iterrows():
+        day = e.get("walls_day")
+        if pd.isna(day):
+            continue
+        key = (day, str(e.get("walls_expiry", "-")))
+        row = exact.get(key)
+        if row is None:
+            # No expiry in the log (older rows): fall back to the nearest
+            # expiry measured that day, which is what the walls describe.
+            same = by_day.get(day, [])
+            if not same:
+                continue
+            row = min(same, key=lambda r: r.get("dte_to", np.inf))
+        for c in DRIFT_COLS:
+            if c in row:
+                eps.at[idx, c] = row[c]
+        parts = sum(abs(row.get(c, 0.0) or 0.0)
+                    for c in ("oi_driven_pct", "mechanical_pct", "iv_driven_pct"))
+        if parts > 0:
+            share = abs(row.get("oi_driven_pct", 0.0) or 0.0) / parts
+            eps.at[idx, "oi_share"] = share
+            eps.at[idx, "drift_bucket"] = ("oi_led" if share >= oi_share_threshold
+                                           else "mechanical_led")
+        matched += 1
+
+    print(f"[*] drift joined to {matched} of {len(eps)} episodes "
+          f"({(eps['drift_bucket'] == 'no_drift').sum()} without history)")
+    if matched:
+        shares = eps["oi_share"].dropna()
+        if len(shares):
+            print(f"    OI share of structural move: min {shares.min():.2f} "
+                  f"median {shares.median():.2f} max {shares.max():.2f} "
+                  f"(bucket cut at {oi_share_threshold:.2f})")
+    return eps
+
+
+def stratified_summary(eps: pd.DataFrame, horizons, min_n=20) -> pd.DataFrame:
+    """Signed forward move per state group per drift bucket."""
+    rows = []
+    eps = eps.copy()
+    eps["group"] = np.where(eps["state"].isin(ABSORB), "ABSORB",
+                    np.where(eps["state"].isin(NO_DEFENSE), "NO_DEFENSE", "other"))
+    for (grp, bucket), g in eps.groupby(["group", "drift_bucket"], sort=True):
+        for h in horizons:
+            v = g[f"signed_{h}"].dropna()
+            rows.append({"group": grp, "drift_bucket": bucket, "horizon": h,
+                         "n": len(v),
+                         "mean_pts": v.mean() if len(v) else np.nan,
+                         "win_rate": (v > 0).mean() if len(v) else np.nan,
+                         "enough_n": len(v) >= min_n})
+    return pd.DataFrame(rows)
+
+
+def absorb_by_bucket(eps, horizons, perm=10000) -> pd.DataFrame:
+    """Does ABSORB pay better when the walls were genuinely repositioned?"""
+    rows = []
+    a_all = eps[eps["state"].isin(ABSORB)]
+    for h in horizons:
+        a = a_all.loc[a_all["drift_bucket"] == "oi_led", f"signed_{h}"].dropna()
+        b = a_all.loc[a_all["drift_bucket"] == "mechanical_led", f"signed_{h}"].dropna()
+        diff, p = permutation_p(a.values, b.values, n=perm)
+        rows.append({"horizon": h, "n_oi_led": len(a), "n_mechanical_led": len(b),
+                     "oi_led_mean": a.mean() if len(a) else np.nan,
+                     "mechanical_led_mean": b.mean() if len(b) else np.nan,
+                     "difference": diff, "p_permutation": p})
+    return pd.DataFrame(rows)
+
+
 # -------------------------------------------------------------------- stats
 def permutation_p(a, b, n=10000, seed=0):
     """Two-sided p for mean(a) - mean(b) under label shuffling."""
@@ -212,6 +337,11 @@ def main(argv=None):
     ap.add_argument("--horizons", default="1,3,6,12", help="forward bars, comma separated")
     ap.add_argument("--min-n", type=int, default=20, help="episodes before a row is trusted")
     ap.add_argument("--perm", type=int, default=10000, help="permutation draws")
+    ap.add_argument("--drift", default=None,
+                    help=f"drift history to stratify by (default: {DEFAULT_DRIFT})")
+    ap.add_argument("--oi-share-threshold", type=float, default=0.5,
+                    help="OI share of the structural move above which a day "
+                         "counts as oi_led (default 0.5)")
     a = ap.parse_args(argv)
     horizons = [int(x) for x in a.horizons.split(",") if x.strip()]
 
@@ -249,6 +379,20 @@ def main(argv=None):
     print(cmp.to_string(index=False, float_format=lambda v: f"{v:,.4f}"))
     print(f"\n{len(horizons)} horizons tested, so treat a single p below 0.05 as "
           "one of several looks, not a discovery.")
+    hist = read_drift_history(a.drift)
+    eps = join_drift(eps, hist, a.oi_share_threshold)
+    if not hist.empty and (eps["drift_bucket"] != "no_drift").any():
+        print()
+        print("BY DRIFT BUCKET -- were the walls repositioned, or just displaced?")
+        st = stratified_summary(eps, horizons, a.min_n)
+        print(st.to_string(index=False, float_format=lambda v: f"{v:,.2f}"))
+        print()
+        print("ABSORB: oi_led vs mechanical_led")
+        ab = absorb_by_bucket(eps, horizons, a.perm)
+        print(ab.to_string(index=False, float_format=lambda v: f"{v:,.4f}"))
+        print("\nSplitting rare touches into buckets compounds the sample problem: "
+              "each cell needs its own ~20 episodes, not 20 in total.")
+
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cvd_state_episodes.csv")
     eps.to_csv(out, index=False)
     print(f"\nepisodes written to {out}")

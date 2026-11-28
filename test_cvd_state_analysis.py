@@ -133,5 +133,106 @@ check("directions are +/-1", sorted(set(cs.STATE_DIRECTION.values())), [-1, 1])
 check("absorb pair", cs.ABSORB, (1, 5))
 check("no-defense pair", cs.NO_DEFENSE, (2, 6))
 
+# ---------------------------------------------------------------- drift join
+HEADER_X = HEADER + ";walls_expiry"
+
+
+def row_x(t, state, name, side="PUT", close=100000.0, expiry="2026-12-04",
+          walls_date="2026.11.30"):
+    base = row(t, state, name, side, close)
+    base = base.replace(";2026.11.28", f";{walls_date}")
+    return base + f";{expiry}"
+
+
+def write_log_x(rows):
+    p = os.path.join(tempfile.mkdtemp(), "gex_cvd_states.csv")
+    with open(p, "w", encoding="latin-1") as fh:
+        fh.write(HEADER_X + "\n")
+        for r in rows:
+            fh.write(r + "\n")
+    return p
+
+
+def write_drift(rows):
+    p = os.path.join(tempfile.mkdtemp(), "drift_history.csv")
+    pd.DataFrame(rows).to_csv(p, index=False)
+    return p
+
+
+print("\n11. the date formats are reconciled (MQL writes dots, drift writes dashes)")
+lx = write_log_x([row_x("2026.11.30 10:05:00", 1, "ABSORB LONG (A)")])
+dx = cs.read_log(lx)
+check("walls_day parsed from 2026.11.30", str(dx["walls_day"].iloc[0]), "2026-11-30")
+check("walls_expiry carried", dx["walls_expiry"].iloc[0], "2026-12-04")
+# same walls date as the drift history below, but no expiry column at all
+old_rows = [row("2026.11.30 10:05:00", 1, "ABSORB LONG (A)")
+            .replace(";2026.11.28", ";2026.11.30")]
+old = cs.read_log(write_log(old_rows))
+check("log without the column still loads", old["walls_expiry"].iloc[0], "-")
+check("its walls_day is the drift day", str(old["walls_day"].iloc[0]), "2026-11-30")
+
+print("\n12. join matches on date AND expiry, not date alone")
+drift = write_drift([
+    # same day, two expiries -- only the 12-04 row should attach
+    dict(to_date="2026-11-30", expiry="2026-12-04", dte_to=4, d_centroid_pct=1.0,
+         oi_driven_pct=0.9, mechanical_pct=0.1, iv_driven_pct=0.0,
+         residual_pct=0.0, spot_from=171.0, spot_to=173.0),
+    dict(to_date="2026-11-30", expiry="2026-12-11", dte_to=9, d_centroid_pct=-5.0,
+         oi_driven_pct=0.0, mechanical_pct=-5.0, iv_driven_pct=0.0,
+         residual_pct=0.0, spot_from=171.0, spot_to=173.0),
+])
+hist = cs.read_drift_history(drift)
+check("two drift rows", len(hist), 2)
+eps = cs.join_drift(cs.to_episodes(dx), hist)
+check("matched the 12-04 row", float(eps["d_centroid_pct"].iloc[0]), 1.0, tol=1e-9)
+check("not the 12-11 row", float(eps["mechanical_pct"].iloc[0]), 0.1, tol=1e-9)
+check("oi share 0.9/(0.9+0.1)", float(eps["oi_share"].iloc[0]), 0.9, tol=1e-9)
+check("bucket", eps["drift_bucket"].iloc[0], "oi_led")
+
+print("\n13. a log with no expiry falls back to the nearest expiry that day")
+eps_fb = cs.join_drift(cs.to_episodes(old), hist)
+check("fell back to the 4-DTE row", float(eps_fb["d_centroid_pct"].iloc[0]), 1.0, tol=1e-9)
+
+print("\n14. the bucket cut is honoured, and mechanical days land the other side")
+mech = write_drift([dict(to_date="2026-11-30", expiry="2026-12-04", dte_to=4,
+                         d_centroid_pct=1.0, oi_driven_pct=0.2, mechanical_pct=0.8,
+                         iv_driven_pct=0.0, residual_pct=0.0, spot_from=171.0,
+                         spot_to=173.0)])
+e2 = cs.join_drift(cs.to_episodes(dx), cs.read_drift_history(mech))
+check("share 0.2 -> mechanical_led", e2["drift_bucket"].iloc[0], "mechanical_led")
+e3 = cs.join_drift(cs.to_episodes(dx), cs.read_drift_history(mech),
+                   oi_share_threshold=0.15)
+check("a lower cut flips it to oi_led", e3["drift_bucket"].iloc[0], "oi_led")
+
+print("\n15. unmatched episodes are kept and labelled, never dropped")
+far = write_drift([dict(to_date="2026-12-15", expiry="2026-12-18", dte_to=3,
+                        d_centroid_pct=1.0, oi_driven_pct=1.0, mechanical_pct=0.0,
+                        iv_driven_pct=0.0, residual_pct=0.0, spot_from=1.0, spot_to=1.0)])
+e4 = cs.join_drift(cs.to_episodes(dx), cs.read_drift_history(far))
+check("episode kept", len(e4), 1)
+check("labelled no_drift", e4["drift_bucket"].iloc[0], "no_drift")
+check("drift columns stay NaN", bool(np.isnan(e4["oi_driven_pct"].iloc[0])), True)
+check("no drift history at all -> all no_drift",
+      cs.join_drift(cs.to_episodes(dx), pd.DataFrame())["drift_bucket"].iloc[0],
+      "no_drift")
+
+print("\n16. stratified summary splits by group and bucket")
+rows = ([row_x(f"2026.11.30 10:{m:02d}:00", 1, "ABSORB LONG (A)") for m in (5, 20, 35)]
+        + [row_x(f"2026.11.30 11:{m:02d}:00", 2, "NO DEFENSE - dont catch")
+           for m in (5, 20)])
+eps5 = cs.to_episodes(cs.read_log(write_log_x(rows)))
+eps5 = cs.forward_returns(eps5, bars_for, [1])
+eps5 = cs.join_drift(eps5, hist)
+st = cs.stratified_summary(eps5, [1], min_n=2)
+check("ABSORB row present", int(st[(st.group == "ABSORB")]["n"].iloc[0]), 3)
+check("NO_DEFENSE row present", int(st[(st.group == "NO_DEFENSE")]["n"].iloc[0]), 2)
+check("both in the oi_led bucket", sorted(set(st["drift_bucket"])), ["oi_led"])
+
+print("\n17. absorb_by_bucket needs both buckets before it reports a p")
+ab = cs.absorb_by_bucket(eps5, [1], perm=200)
+check("oi_led counted", int(ab["n_oi_led"].iloc[0]), 3)
+check("no mechanical_led episodes", int(ab["n_mechanical_led"].iloc[0]), 0)
+check("p is nan with one empty bucket", bool(np.isnan(ab["p_permutation"].iloc[0])), True)
+
 print("\n" + ("ALL PASS" if not fails else "FAILURES: " + ", ".join(fails)))
 sys.exit(1 if fails else 0)
