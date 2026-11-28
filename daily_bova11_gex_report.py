@@ -20,6 +20,8 @@ except ImportError as exc:
 
 import b3_options_loader
 import get_b3_data
+import rtd_chain_loader
+from constants import GEX_OI_SOURCE, GEX_RTD_CHAIN_PATH
 from gex_utils import compute_weekly_walls, find_gamma_flip
 from gex_zones import select_significant_zones as _select_significant_zones
 from mt5_connector import MT5Connector
@@ -70,23 +72,50 @@ def _multiday_only_open_interest(underlying="BOVA11", oi_csv_path=None, multiday
 def _build_top_strikes(df: pd.DataFrame, top_n: int = 10) -> pd.DataFrame:
     work = df.copy()
     work["is_put"] = work["Tipo"].str.upper().str.contains("PUT")
-    work["call_oi"] = np.where(~work["is_put"], work["Tit."], 0.0)
-    work["put_oi"] = np.where(work["is_put"], work["Tit."], 0.0)
+    # Contracts traded per side (COTAHIST QUATOT), not open interest.
+    work["call_qty"] = np.where(~work["is_put"], work["Tit."], 0.0)
+    work["put_qty"] = np.where(work["is_put"], work["Tit."], 0.0)
 
     top = work.groupby("Strike", as_index=False).agg(
         GEX_customer=("GEX_customer", "sum"),
-        call_oi=("call_oi", "sum"),
-        put_oi=("put_oi", "sum"),
+        call_qty=("call_qty", "sum"),
+        put_qty=("put_qty", "sum"),
     )
     top["abs_gex"] = top["GEX_customer"].abs()
     top["bias"] = np.where(top["GEX_customer"] >= 0, "CALL", "PUT")
     top = top.sort_values(["abs_gex", "Strike"], ascending=[False, True]).head(top_n)
-    return top[["Strike", "GEX_customer", "bias", "call_oi", "put_oi"]]
+    return top[["Strike", "GEX_customer", "bias", "call_qty", "put_qty"]]
 
 
-def _compute_report(spot: float) -> dict:
-    oi_mode = "B3_HISTORY"
-    df = b3_options_loader.load_b3_options_data("BOVA11", spot)
+def _resolve_oi_override(oi_source: str, chain_path: str):
+    """Build the OI override frame for *oi_source*, or None for COTAHIST.
+
+    Returns ``(override_or_None, requested_mode)``. A requested RTD source
+    that cannot be read falls back to COTAHIST rather than failing the run,
+    because a volume-weighted profile is still useful and the printed header
+    will say which one was used.
+    """
+    if str(oi_source).upper() != "RTD_CSV":
+        return None, "B3_HISTORY"
+    logger.info(f"OI source requested: RTD_CSV -- {chain_path}")
+    override = rtd_chain_loader.rtd_chain_as_external_oi(chain_path)
+    if override.empty:
+        logger.warning("RTD chain unusable -- falling back to COTAHIST traded quantity")
+        return None, "B3_HISTORY"
+    return override, "RTD_CSV"
+
+
+def _compute_report(spot: float, oi_source: str = None, chain_path: str = None) -> dict:
+    oi_source = oi_source or GEX_OI_SOURCE
+    chain_path = chain_path or GEX_RTD_CHAIN_PATH
+    override, oi_mode = _resolve_oi_override(oi_source, chain_path)
+    df = b3_options_loader.load_b3_options_data("BOVA11", spot, oi_override=override)
+    # The loader falls back on its own if the override matched nothing.
+    if override is not None and "Tit_b3_qty" not in df.columns:
+        oi_mode = "B3_HISTORY"
+    weight_label = ("open interest (RTD chain)" if oi_mode == "RTD_CSV"
+                    else "contracts TRADED (COTAHIST QUATOT)")
+    size_noun = "open interest" if oi_mode == "RTD_CSV" else "traded quantity"
 
     if df.empty:
         logger.error(f"No BOVA11 options data returned for mode {oi_mode}")
@@ -109,11 +138,12 @@ def _compute_report(spot: float) -> dict:
 
     # 3. Check for suspicious OI/volume (all zeros or extreme outliers)
     if (df['Tit.'] == 0).all():
-        warnings.append("WARNING: All open interest (Tit.) values are zero!")
+        warnings.append(f"WARNING: All {size_noun} (Tit.) values are zero!")
     if (df['VolFin'] == 0).all():
         warnings.append("WARNING: All volume (VolFin) values are zero!")
     if df['Tit.'].max() > 10 * (df['Tit.'].median() if df['Tit.'].median() > 0 else 1):
-        warnings.append("WARNING: Extreme OI outlier detected (max much greater than median)")
+        warnings.append(f"WARNING: Extreme {size_noun} outlier detected "
+                        "(max much greater than median)")
     if df['VolFin'].max() > 10 * (df['VolFin'].median() if df['VolFin'].median() > 0 else 1):
         warnings.append("WARNING: Extreme volume outlier detected (max much greater than median)")
 
@@ -145,9 +175,11 @@ def _compute_report(spot: float) -> dict:
 
     calls = df[df["Tipo"].str.upper().str.contains("CALL")]
     puts = df[df["Tipo"].str.upper().str.contains("PUT")]
-    total_call_oi = float(calls["Tit."].sum())
-    total_put_oi = float(puts["Tit."].sum())
-    pcr = total_put_oi / total_call_oi if total_call_oi > 0 else float("nan")
+    # NB: Tit. is COTAHIST QUATOT (contracts traded), so these totals and the
+    # ratio below are volume-based -- they are not open-interest figures.
+    total_call_qty = float(calls["Tit."].sum())
+    total_put_qty = float(puts["Tit."].sum())
+    pcr = total_put_qty / total_call_qty if total_call_qty > 0 else float("nan")
 
     peak_idx = combined["GEX_customer"].abs().idxmax()
     peak_strike = float(combined.loc[peak_idx, "Strike"])
@@ -155,6 +187,7 @@ def _compute_report(spot: float) -> dict:
 
     return {
         "oi_mode": oi_mode,
+        "weight_label": weight_label,
         "spot": float(spot),
         "chain_rows": int(len(df)),
         "call_wall": call_wall,
@@ -163,8 +196,8 @@ def _compute_report(spot: float) -> dict:
         "total_gex": float(combined["GEX_customer"].sum()),
         "peak_strike": peak_strike,
         "peak_gex": peak_gex,
-        "total_call_oi": total_call_oi,
-        "total_put_oi": total_put_oi,
+        "total_call_qty": total_call_qty,
+        "total_put_qty": total_put_qty,
         "pcr": pcr,
         "weekly": weekly,
         "resist_zones": resist_zones,
@@ -189,6 +222,7 @@ def _fmt_pct(value: float) -> str:
 def _print_report(report: dict) -> None:
     logger.info(f"{'=' * 90}")
     logger.info(f"BOVA11 DAILY GEX REPORT -- {report['oi_mode']}")
+    logger.info(f"GEX weighted by {report.get('weight_label', 'contracts TRADED (COTAHIST QUATOT)')}")
     logger.info(f"{'=' * 90}")
     logger.info(f"Spot           : {_fmt_num(report['spot'])}")
     logger.info(f"Chain Rows     : {report['chain_rows']}")
@@ -198,9 +232,13 @@ def _print_report(report: dict) -> None:
     logger.info(f"Total GEX      : {_fmt_num(report['total_gex'])}")
     logger.info(f"Peak Strike    : {_fmt_num(report['peak_strike'])}")
     logger.info(f"Peak GEX       : {_fmt_num(report['peak_gex'])}")
-    logger.info(f"Total Call OI  : {_fmt_num(report['total_call_oi'])}")
-    logger.info(f"Total Put OI   : {_fmt_num(report['total_put_oi'])}")
-    logger.info(f"PCR            : {_fmt_pct(report['pcr'])}")
+    _is_oi = report.get("oi_mode") == "RTD_CSV"
+    _call_lbl = "Call OI" if _is_oi else "Call Qty Traded"
+    _put_lbl = "Put OI" if _is_oi else "Put Qty Traded"
+    _pcr_lbl = "PCR (OI)" if _is_oi else "PCR (volume)"
+    logger.info(f"{_call_lbl:<15}: {_fmt_num(report['total_call_qty'])}")
+    logger.info(f"{_put_lbl:<15}: {_fmt_num(report['total_put_qty'])}")
+    logger.info(f"{_pcr_lbl:<15}: {_fmt_pct(report['pcr'])}")
     # Print any data quality warnings
     if 'warnings' in report and report['warnings']:
         logger.warning("DATA QUALITY WARNINGS:")
@@ -233,12 +271,14 @@ def _print_report(report: dict) -> None:
     except Exception as e:
         logger.error(f"[Plotting Error] {e}")
 
-    print("\nTOP CUSTOMER GEX STRIKES")
+    print("\nTOP CUSTOMER GEX STRIKES (qty = "
+          + ("open interest)" if report.get("oi_mode") == "RTD_CSV"
+             else "contracts traded, not OI)"))
     print(report["top_strikes"].to_string(index=False, formatters={
         "Strike": lambda v: f"{float(v):.2f}",
         "GEX_customer": lambda v: f"{float(v):,.2f}",
-        "call_oi": lambda v: f"{float(v):,.0f}",
-        "put_oi": lambda v: f"{float(v):,.0f}",
+        "call_qty": lambda v: f"{float(v):,.0f}",
+        "put_qty": lambda v: f"{float(v):,.0f}",
     }))
 
     print("\nWEEKLY WALLS")
@@ -268,7 +308,34 @@ def _print_report(report: dict) -> None:
         print("NONE")
 
 
-def main() -> None:
+def _parse_args(argv) -> dict:
+    """``--oi-source b3|rtd`` and ``--chain <path>`` override constants.py."""
+    opts = {"oi_source": None, "chain_path": None}
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("--oi-source", "--oi_source") and i + 1 < len(argv):
+            val = argv[i + 1].strip().upper()
+            opts["oi_source"] = {"RTD": "RTD_CSV", "RTD_CSV": "RTD_CSV",
+                                 "B3": "B3_HISTORY",
+                                 "B3_HISTORY": "B3_HISTORY"}.get(val, val)
+            i += 2
+            continue
+        if arg == "--chain" and i + 1 < len(argv):
+            opts["chain_path"] = argv[i + 1]
+            i += 2
+            continue
+        if arg in ("-h", "--help"):
+            print("usage: daily_bova11_gex_report.py "
+                  "[--oi-source b3|rtd] [--chain <csv>]")
+            raise SystemExit(0)
+        logger.warning(f"ignoring unknown argument: {arg}")
+        i += 1
+    return opts
+
+
+def main(argv=None) -> None:
+    opts = _parse_args(list(argv if argv is not None else sys.argv[1:]))
     mt5_conn = MT5Connector()
     try:
         spot = _resolve_bova11_spot(mt5_conn)
@@ -276,7 +343,7 @@ def main() -> None:
             logger.error("Could not resolve BOVA11 spot price")
             raise RuntimeError("Could not resolve BOVA11 spot price")
 
-        report = _compute_report(spot)
+        report = _compute_report(spot, opts["oi_source"], opts["chain_path"])
         _print_report(report)
     except Exception as e:
         logger.exception(f"[FATAL ERROR] {e}")

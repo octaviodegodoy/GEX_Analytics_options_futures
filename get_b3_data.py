@@ -193,7 +193,9 @@ def _parse_cotahist_content(content: str) -> pd.DataFrame:
             'best_bid': int(line[121:134]) / 100.0,
             'best_ask': int(line[134:147]) / 100.0,
             'num_trades': int(line[147:152]),
-            'quantity': int(line[152:170]),       # ← This is OI for options
+            # QUATOT -- total quantity TRADED this session. COTAHIST has no
+            # open-interest field at all, so this is a volume proxy, not OI.
+            'quantity': int(line[152:170]),
             'volume': int(line[170:188]) / 100.0,
             'strike': int(line[188:201]) / 100.0,
             'expiration': line[202:210].strip(),
@@ -254,7 +256,14 @@ def extract_options_oi(
     underlying: str = "BOVA11",
 ) -> pd.DataFrame:
     """
-    From raw B3 data, extract options OI for a given underlying.
+    From raw B3 data, extract per-option size for a given underlying.
+
+    The 'oi' column is filled from the first matching source column, in the
+    order: quantity / QUATOT / QuantidadeAberta / ContratoAberto /
+    OpenInterest / OI. COTAHIST only ever provides the first two, which are
+    the quantity TRADED in the session -- so on COTAHIST input 'oi' holds
+    traded contracts (an OI proxy), NOT true open interest. Only a feed that
+    supplies one of the later column names gives real OI.
 
     B3 Option Ticker Format:
         PETRX999
@@ -313,6 +322,7 @@ def extract_options_oi(
             continue
 
         # OI column — try multiple possible names
+        # NB: 'quantity'/'QUATOT' come first and are TRADED quantity, not OI.
         oi = 0
         for oi_col in ['quantity', 'QUATOT', 'QuantidadeAberta',
                         'ContratoAberto', 'OpenInterest', 'OI']:
@@ -372,8 +382,9 @@ def extract_options_oi(
         calls = result_df[result_df['type'] == 'call']
         puts = result_df[result_df['type'] == 'put']
         print(f"\n   [*] Options for {underlying}:")
-        print(f"      Calls: {len(calls)} strikes | Total OI: {calls['oi'].sum():,.0f}")
-        print(f"      Puts:  {len(puts)} strikes | Total OI: {puts['oi'].sum():,.0f}")
+        print(f"      Calls: {len(calls)} strikes | Total size: {calls['oi'].sum():,.0f}")
+        print(f"      Puts:  {len(puts)} strikes | Total size: {puts['oi'].sum():,.0f}")
+        print("      (size = traded quantity on COTAHIST input, not open interest)")
 
     return result_df
 
@@ -421,10 +432,10 @@ def build_gex_chain_from_b3(
 
     # Pivot to GEX-ready format
     calls = options[options['type'] == 'call'][['strike', 'oi', 'volume']].rename(
-        columns={'oi': 'call_oi', 'volume': 'call_vol'}
+        columns={'oi': 'call_qty', 'volume': 'call_vol'}
     )
     puts = options[options['type'] == 'put'][['strike', 'oi', 'volume']].rename(
-        columns={'oi': 'put_oi', 'volume': 'put_vol'}
+        columns={'oi': 'put_qty', 'volume': 'put_vol'}
     )
 
     chain = pd.merge(calls, puts, on='strike', how='outer').fillna(0)
@@ -442,7 +453,7 @@ def build_gex_chain_from_b3(
     chain['expiration_date'] = datetime(now.year, now.month + 1, 17)
 
     print(f"\n[OK] GEX-ready chain: {len(chain)} strikes")
-    print(chain[['strike', 'call_oi', 'put_oi','expiration_date']].head().to_string(index=False))
+    print(chain[['strike', 'call_qty', 'put_qty', 'expiration_date']].head().to_string(index=False))
 
     return chain
 
@@ -629,6 +640,10 @@ def fetch_multiday_volume(
 def load_external_oi(filepath: str) -> pd.DataFrame:
     """
     Load Open Interest data from an external CSV file.
+
+    Two layouts are accepted. A two-sided RTD chain export (calls left, puts
+    right, one row per strike, ``k``/``M`` suffixes) is detected and handed to
+    ``rtd_chain_loader``; anything else is read as the long form below.
     The user can generate this from any source (B3 website, Bloomberg,
     paid data feeds, etc.).
 
@@ -644,6 +659,14 @@ def load_external_oi(filepath: str) -> pd.DataFrame:
     if not os.path.exists(filepath):
         print(f"   [X] OI file not found: {filepath}")
         return pd.DataFrame()
+
+    # Two-sided RTD chain export -> delegate to the dedicated parser.
+    try:
+        from rtd_chain_loader import looks_like_rtd_chain, rtd_chain_as_external_oi
+        if looks_like_rtd_chain(filepath):
+            return rtd_chain_as_external_oi(filepath)
+    except ImportError as exc:
+        print(f"   [!] rtd_chain_loader unavailable ({exc}); trying long format")
 
     try:
         df = pd.read_csv(filepath, encoding='latin-1')
@@ -694,7 +717,10 @@ def fetch_open_interest(
             1. External CSV file (user-provided real OI)
             2. Multi-day COTAHIST volume accumulation (OI proxy)
 
-    Returns DataFrame with columns: ticker, oi
+    Returns DataFrame with columns: ticker, oi, oi_source
+
+    Only the external-CSV branch yields true open interest; the fallback is a
+    traded-volume proxy. Always check 'oi_source' before calling it OI.
     """
     # Priority 1: External OI file
     if oi_csv_path:

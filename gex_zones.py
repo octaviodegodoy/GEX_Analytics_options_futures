@@ -72,8 +72,12 @@ def format_gex_compact(value):
     return f"{value:.1f}"
 
 
-def format_oi(value):
-    """Compact OI formatter for console tables."""
+def format_qty(value):
+    """Compact contract-count formatter for console tables.
+
+    Formats ``Tit.`` values, which are contracts traded (COTAHIST QUATOT),
+    not open interest.
+    """
     if value is None or not np.isfinite(value):
         return "-"
     return f"{int(round(float(value))):,}"
@@ -312,8 +316,9 @@ def build_pin_candidates_snapshot(df, spot, top_n=5, pct_range=0.05):
     sign = np.where(is_put, -1.0, 1.0)
     focus_df["GEX_customer"] = focus_df["Gamma"] * (spot ** 2) * focus_df["Tit."] * sign
     focus_df["dealer_gex"] = -focus_df["GEX_customer"]
-    focus_df["call_oi"] = np.where(~is_put, focus_df["Tit."], 0.0)
-    focus_df["put_oi"] = np.where(is_put, focus_df["Tit."], 0.0)
+    # Contracts traded per side (COTAHIST QUATOT), not open interest.
+    focus_df["call_qty"] = np.where(~is_put, focus_df["Tit."], 0.0)
+    focus_df["put_qty"] = np.where(is_put, focus_df["Tit."], 0.0)
 
     lo = spot * (1.0 - pct_range)
     hi = spot * (1.0 + pct_range)
@@ -323,8 +328,8 @@ def build_pin_candidates_snapshot(df, spot, top_n=5, pct_range=0.05):
 
     pins = near.groupby("Strike", as_index=False).agg(
         dealer_gex=("dealer_gex", "sum"),
-        call_oi=("call_oi", "sum"),
-        put_oi=("put_oi", "sum"),
+        call_qty=("call_qty", "sum"),
+        put_qty=("put_qty", "sum"),
     )
 
     pins = pins[pins["dealer_gex"] > 0].sort_values(
@@ -334,8 +339,8 @@ def build_pin_candidates_snapshot(df, spot, top_n=5, pct_range=0.05):
     if pins.empty:
         pins = near.groupby("Strike", as_index=False).agg(
             dealer_gex=("dealer_gex", "sum"),
-            call_oi=("call_oi", "sum"),
-            put_oi=("put_oi", "sum"),
+            call_qty=("call_qty", "sum"),
+            put_qty=("put_qty", "sum"),
         ).sort_values(["dealer_gex", "Strike"], ascending=[False, False]).head(top_n)
 
     dte_val = int(np.nanmin(focus_df["DTE"])) if "DTE" in focus_df.columns and not focus_df["DTE"].isna().all() else np.nan

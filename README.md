@@ -11,6 +11,68 @@ BOVA11 — B3 Brazilian options via COTAHIST + OI proxy
 - Call/Put walls and Gamma Flip
 - $IND ↔ BOVA11 Kalman regression & delta-neutral hedge sizing
 
+## GEX size source — traded volume vs real open interest
+
+Gamma exposure is `gamma x spot^2 x size x sign`, and there are two candidates
+for *size*. They produce materially different walls and gamma flips, so every
+report states which one it used.
+
+| Source | `GEX_OI_SOURCE` | What `size` is | Where it comes from |
+|---|---|---|---|
+| COTAHIST | `B3_HISTORY` (default) | contracts **traded** in the session (QUATOT) | the daily B3 file, downloaded automatically |
+| RTD chain | `RTD_CSV` | **true open interest** (`C. Abertos`) | a two-sided chain export you save yourself |
+
+COTAHIST has no open-interest field at all, so `B3_HISTORY` is a volume proxy
+— a one-session snapshot of flow, not of accumulated positioning. Measured on
+the 2026-12-04 BOVA11 weekly with spot at 173.81, swapping only the weight:
+
+| | traded qty | true OI |
+|---|---|---|
+| call wall | 174 | 180 |
+| put wall | 172 | 172 |
+| gamma flip | 173.98 | 159.19 |
+| PCR | 0.84 | 0.32 |
+
+Traded volume puts spot *on* the flip (transition zone); real OI puts it 14
+points above one (settled positive gamma). Opposite playbooks, so pick
+deliberately rather than by default.
+
+### Using real open interest
+
+Export the chain from your RTD sheet to the path in `GEX_RTD_CHAIN_PATH`
+(default `%APPDATA%/MetaQuotes/Terminal/Common/Files/bova11_options_chain.csv`),
+keeping the layout the sheet produces — `;` separated, calls to the left of
+`Strike`, puts to the right, with the `C. Abertos` columns present:
+
+```
+Ativo;Volume;C. Abertos;Bid;Ask;Strike;Bid;Ask;C. Abertos;Volume;Ativo
+BOVAL174W1;3.84M;4M;0.00;0.00;174.00;0.00;0.00;318k;679.43k;BOVAX174W1
+```
+
+Then either flip `GEX_OI_SOURCE = "RTD_CSV"` in `constants.py`, or run:
+
+```
+python daily_bova11_gex_report.py --oi-source rtd
+python daily_bova11_gex_report.py --oi-source rtd --chain path\to\chain.csv
+```
+
+Three things to know about this path:
+
+- **Matching is by ticker**, so the chain is cut down to the legs your export
+  actually covers, and uncovered expiries are dropped rather than silently
+  falling back to traded volume for them. One export of one weekly gives a
+  one-expiry profile, and the run prints which expiries survived.
+- **Legs absent from COTAHIST are dropped.** Implied vol is still inverted from
+  B3 closing prices, so a strike that never traded has no IV and cannot be
+  priced. The run reports how many were dropped.
+- **The export rounds large figures.** `k`/`M` suffixes mean an OI printed as
+  `6M` is only known to +/- 500,000. The reader records that half-step per leg
+  and lists every value whose rounding exceeds 1%, because a rounded strike
+  that happens to dominate the gamma total deserves a second look.
+
+Run `python test_rtd_chain_loader.py` to check the reader against your own
+export.
+
 ## Requirements
 
 **Python 3.10** (64-bit) — required by MetaTrader 5. The MT5 Python integration only supports the **64-bit** build. Install it from [python.org](https://www.python.org/downloads/release/python-3100/) and make sure "Add Python to PATH" is checked.

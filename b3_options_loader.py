@@ -3,7 +3,12 @@
 B3 Options Data Loader
 ----------------------
 Fetches B3 COTAHIST data, classifies call/put, computes Greeks via
-Black-Scholes, and merges real OI when available.
+Black-Scholes.
+
+Weighting note: the only size figure COTAHIST carries is QUATOT, the quantity
+TRADED in the session (exposed here as ``Tit.``). It is NOT open interest --
+COTAHIST has no OI field -- so every GEX built from this loader is a
+volume-weighted gamma profile, not an OI-weighted one.
 """
 import os
 import sys
@@ -29,11 +34,67 @@ if PARENT_DIR not in sys.path:
 from get_b3_data import fetch_b3_historical_file, search_b3_historical_file
 
 
-def load_b3_options_data(underlying, spot, date=None):
+def _apply_oi_override(df, oi_override):
+    """Replace the traded-quantity weight in ``Tit.`` with real open interest.
+
+    *oi_override* is a DataFrame of ``ticker, oi`` (as produced by
+    ``get_b3_data.load_external_oi`` / ``rtd_chain_loader``). Matching is by
+    ticker, so only legs the override actually covers survive: mixing true OI
+    for one expiry with traded volume for another would make the GEX profile
+    meaningless. The original COTAHIST figure is kept in ``Tit_b3_qty`` so the
+    two weightings can still be compared.
+
+    Returns ``(df, oi_source)``.
+    """
+    ov = oi_override.rename(columns={'ticker': 'Ticker'})[['Ticker', 'oi']].copy()
+    ov['Ticker'] = ov['Ticker'].astype(str).str.strip().str.upper()
+    ov = ov.dropna(subset=['oi']).groupby('Ticker', as_index=False)['oi'].sum()
+
+    keys = df['Ticker'].astype(str).str.strip().str.upper()
+    matched_mask = keys.isin(set(ov['Ticker']))
+    n_chain, n_matched = len(df), int(matched_mask.sum())
+    unmatched_override = sorted(set(ov['Ticker']) - set(keys))
+
+    print(f"[*] OI override: {len(ov)} legs supplied, matched {n_matched}"
+          f" of {n_chain} COTAHIST legs by ticker")
+    if n_matched == 0:
+        print("   [X] No ticker overlap -- keeping COTAHIST traded quantity")
+        return df, 'b3_history'
+    if unmatched_override:
+        print(f"   [!] {len(unmatched_override)} supplied leg(s) absent from COTAHIST"
+              f" (no close price, so no IV): {', '.join(unmatched_override[:6])}"
+              + (' ...' if len(unmatched_override) > 6 else ''))
+
+    covered = sorted(df.loc[matched_mask, 'Expiration'].unique())
+    dropped_exp = sorted(set(df['Expiration'].unique()) - set(covered))
+    df = df[matched_mask].copy()
+    df['Ticker_key'] = df['Ticker'].astype(str).str.strip().str.upper()
+    df = df.merge(ov, left_on='Ticker_key', right_on='Ticker', how='left',
+                  suffixes=('', '_ov'))
+    df = df.drop(columns=[c for c in ('Ticker_ov', 'Ticker_key') if c in df.columns])
+    df['Tit_b3_qty'] = df['Tit.']
+    df['Tit.'] = df['oi'].astype(float)
+    df = df.drop(columns=['oi'])
+
+    print(f"   Expiries covered: "
+          f"{', '.join(pd.Timestamp(d).strftime('%Y-%m-%d') for d in covered)}")
+    if dropped_exp:
+        print(f"   Dropped {len(dropped_exp)} uncovered expiry(ies): "
+              f"{', '.join(pd.Timestamp(d).strftime('%Y-%m-%d') for d in dropped_exp)}")
+    print(f"   GEX weight is now TRUE OPEN INTEREST for {len(df)} legs")
+    return df, 'rtd_csv'
+
+
+def load_b3_options_data(underlying, spot, date=None, oi_override=None):
     """
     Fetch options from B3 historical file and compute Greeks via Black-Scholes.
     Returns DataFrame with columns:
         Ticker, Tipo, Strike, Ultimo, IV, Delta, Gamma, Tit., VolFin
+
+    ``Tit.`` is COTAHIST QUATOT -- contracts traded, not open interest. Pass
+    *oi_override* (a ``ticker, oi`` frame from ``rtd_chain_loader`` or
+    ``get_b3_data.load_external_oi``) to weight the GEX by real OI instead;
+    the chain is then restricted to the legs that override covers.
     """
 
     raw = fetch_b3_historical_file(date)
@@ -111,23 +172,30 @@ def load_b3_options_data(underlying, spot, date=None):
         'IV': np.array(ivs),
         'Delta': np.array(deltas),
         'Gamma': np.array(gammas),
-        'Tit.': options['quantity'].values.astype(float),
+        'Tit.': options['quantity'].values.astype(float),   # QUATOT: contracts traded, NOT open interest
         'VolFin': options['volume'].values.astype(float),
         'DTE': options['DTE'].values.astype(int),
         'Expiration': options['Expiration'].values,
     })
 
 
-    # ---- OI source: B3 historical OI only ----
+    # ---- Size source: COTAHIST traded quantity, unless overridden with real OI ----
     oi_source = 'b3_history'
-    print("[*] OI source: B3_HISTORY (using only B3 historical OI from file)")
+    print("[*] Size source: B3_HISTORY traded quantity (QUATOT) -- COTAHIST carries no open interest")
+    if oi_override is not None and not oi_override.empty:
+        df, oi_source = _apply_oi_override(df, oi_override)
+        if df.empty:
+            print("   [X] OI override left an empty chain")
+            return df
 
     calls_n = (df['Tipo'] == 'CALL').sum()
     puts_n = (df['Tipo'] == 'PUT').sum()
     dte_dist = df['DTE'].value_counts().sort_index()
     print(f"[*] Built chain: {len(df)} records ({calls_n} calls, {puts_n} puts)")
     print(f"   DTE distribution: {dict(dte_dist.head(5))}")
-    print(f"   GEX weight: {'OI' if 'volume' not in oi_source else 'Volume (OI proxy)'}")
+    print("   GEX weight: " + ("TRUE open interest (external chain)"
+          if oi_source == 'rtd_csv'
+          else "contracts traded (OI proxy, not true open interest)"))
 
     # ---- Filter to only the 2 next expiring dates for GEX analysis ----
     today = pd.Timestamp.now().normalize()

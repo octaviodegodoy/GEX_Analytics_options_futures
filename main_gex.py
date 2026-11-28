@@ -65,7 +65,7 @@ from gex_zones import (
     classify_sentiment_from_pcr,
     hedging_state as compute_hedging_state,
     format_gex_compact,
-    format_oi,
+    format_qty,
     strength_label,
 )
 from gex_csv_export import export_gex_csv
@@ -94,7 +94,7 @@ async def analyze_options(spot: float, underlying: str = "PETR4", win_mapper=Non
     puts  = df[df['Tipo'].str.upper().str.contains('PUT')]
 
     # ------------------------------------------------------------
-    # PUT/CALL RATIO (global sentiment)
+    # PUT/CALL RATIO (global sentiment) -- on traded quantity, not OI
     # ------------------------------------------------------------
     total_calls = calls['Tit.'].sum()
     total_puts  = puts['Tit.'].sum()
@@ -142,7 +142,7 @@ async def analyze_options(spot: float, underlying: str = "PETR4", win_mapper=Non
     print(df_pcr)
 
     # ------------------------------------------------------------
-    # GAMMA EXPOSURE (Customer)  —  Dollar Gamma = bs_gamma × S² × OI
+    # GAMMA EXPOSURE (Customer)  —  Dollar Gamma = bs_gamma × S² × traded qty
     # ------------------------------------------------------------
     df['GEX_customer'] = df['Gamma'] * (spot ** 2) * df['Tit.']
     df['GEX_customer'] = df['GEX_customer'] * np.where(df['Tipo'].str.upper().str.contains('CALL'), 1, -1)
@@ -218,7 +218,7 @@ async def analyze_options(spot: float, underlying: str = "PETR4", win_mapper=Non
     print("EXTENDED MARKET STRUCTURE METRICS -- STOCK TRACE-Lite View")
     print("="*75)
 
-    print(f"Put/Call Ratio (OI):  {pcr_global:>6.2f}")
+    print(f"Put/Call Ratio (vol): {pcr_global:>6.2f}")
     if 0.9 <= pcr_global <= 1.1:
         sentiment = "Neutral"
     elif pcr_global > 1.1:
@@ -301,7 +301,7 @@ async def analyze_options(spot: float, underlying: str = "PETR4", win_mapper=Non
         cw_win = pw_win = flip_win = spot_win = ""
     print(f"WALLS (C/P): {(f'{call_wall:.2f}' if np.isfinite(call_wall) else 'N/A')}{cw_win} / {(f'{put_wall:.2f}' if np.isfinite(put_wall) else 'N/A')}{pw_win}")
     print(f"GAMMA FLIP : {gamma_flip:.2f}{flip_win}" if np.isfinite(gamma_flip) else "GAMMA FLIP : N/A")
-    print(f"PCR (OI)   : {pcr_global:.2f}")
+    print(f"PCR (vol)  : {pcr_global:.2f}")
     print(f"SPOT       : {spot:.2f}{spot_win}")
     print(f"SENTIMENTO : {sentiment_pt}")
     print(f"IV SKEW    : {iv_skew:.2f}%")
@@ -317,10 +317,10 @@ async def analyze_options(spot: float, underlying: str = "PETR4", win_mapper=Non
         print("\nPIN CANDIDATES (+/-5% FROM SPOT) SNAPSHOT:")
         print(f"Expiry: {pin_snapshot['expiry_label']} ({pin_dte_label})")
         if win_mapper is not None:
-            print(f"{'Strike':>10} {_wlabel:>10} {'Dealer GEX':>14} {'Calls OI':>12} {'Puts OI':>12}")
+            print(f"{'Strike':>10} {_wlabel:>10} {'Dealer GEX':>14} {'Calls Qty':>12} {'Puts Qty':>12}")
             print("-" * 66)
         else:
-            print(f"{'Strike':>10} {'Dealer GEX':>14} {'Calls OI':>12} {'Puts OI':>12}")
+            print(f"{'Strike':>10} {'Dealer GEX':>14} {'Calls Qty':>12} {'Puts Qty':>12}")
             print("-" * 54)
         for _, row in pin_snapshot['pin_candidates'].iterrows():
             win_str = f"{win_mapper.bova11_to_ind(row['Strike']):>10,.0f} " if win_mapper is not None else ""
@@ -328,8 +328,8 @@ async def analyze_options(spot: float, underlying: str = "PETR4", win_mapper=Non
                 f"{row['Strike']:>10.2f} "
                 f"{win_str}"
                 f"{format_gex_compact(row['dealer_gex']):>14} "
-                f"{format_oi(row['call_oi']):>12} "
-                f"{format_oi(row['put_oi']):>12}"
+                f"{format_qty(row['call_qty']):>12} "
+                f"{format_qty(row['put_qty']):>12}"
             )
 
     print("\nZONAS SIGNIFICATIVAS GEX:")

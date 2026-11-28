@@ -162,7 +162,8 @@ def find_gamma_flip(df_options, spot, grid_step=0.25, pct_range=0.15):
     ----------
     df_options : pd.DataFrame
         Raw option rows — must contain ``Strike``, ``IV``, ``DTE``,
-        ``Tipo`` (CALL / PUT), and ``Tit.`` (open interest / volume proxy).
+        ``Tipo`` (CALL / PUT), and ``Tit.`` (contracts traded -- COTAHIST
+        QUATOT, used as an OI proxy; it is not true open interest).
     spot : float
         Current underlying price.
     grid_step : float

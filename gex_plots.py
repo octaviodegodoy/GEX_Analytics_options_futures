@@ -383,7 +383,7 @@ def plot_gex_weekly(weekly_results, spot, underlying, show_plots=False,
             lines.append(("PIN CANDIDATES", "#A855F7"))
             for _, r in pin_candidates.head(5).iterrows():
                 lines.append((f"  {_tbl_strike(r['Strike'])}  |  Dealer GEX {r['dealer_gex']/1e9:.1f}B"
-                              f"  |  C-OI {int(r['call_oi']):,}  |  P-OI {int(r['put_oi']):,}",
+                              f"  |  C-Qty {int(r['call_qty']):,}  |  P-Qty {int(r['put_qty']):,}",
                               "#D8B4FE"))
         if resist_zones is not None and not resist_zones.empty:
             lines.append(("RESISTANCE ZONES", "#60A5FA"))

@@ -1,3 +1,5 @@
+import os
+
 PERIODS = 3
 SHIFT_PERIODS = 0
 MAGIC_NUMBER = 345346
@@ -5,8 +7,8 @@ GEX_MAGIC_NUMBER = 345347          # Separate magic for GEX pending orders
 CALL_OPTION = 0
 UNIX_DAYS_IN_SECONDS = 60*60*24
 MIN_DAYS_TO_EXPIRY = 35*UNIX_DAYS_IN_SECONDS # 45 days in seconds
-ASSET_SYMBOL = ["BOVA11","BRKM5","VALE3","HASH11","PETR4","ITUB4","BBAS3"] #, "GOAU4", "BBAS3", "BRAV3", "ITUB4", "BBDC4", "MGLU3", "RAIZ4"]
-PLOT_GEX = False  # Set to False to skip all GEX chart generation
+ASSET_SYMBOL = ["SIMH3","ROXO34","BOVA11","BBAS3"] # "GOAU4", "BBAS3", "BRAV3", "ITUB4", "BBDC4", "MGLU3", "RAIZ4"
+PLOT_GEX = True  # Set to False to skip all GEX chart generation
 
 # --- TRADING MODE SELECTOR ---
 # Choose "CONSERVATIVE" for low-risk defaults, "MODERATE" for balanced risk
@@ -67,3 +69,16 @@ GEX_TRADE_WINDOW_START = "11:00"  # Earliest entry time (BRT) — skip auction +
 GEX_TRADE_WINDOW_END = "16:30"    # Latest entry time (BRT) — skip low-liquidity close
 GEX_PRE_TRADE_REFRESH_MIN = 15    # Minutes before trading window to recalculate GEX levels
 FUTURES_ROLL_BUFFER_HOURS = 24    # Skip contracts expiring within this many hours (roll to next)
+
+# --- GEX size source -------------------------------------------------------
+# Which size figure weights the gamma exposure.
+#   "B3_HISTORY" - COTAHIST QUATOT, i.e. contracts TRADED in the session.
+#                  COTAHIST has no open-interest field, so this is a proxy.
+#   "RTD_CSV"    - true open interest from a two-sided RTD chain export
+#                  (the "C. Abertos" columns), read by rtd_chain_loader.
+# The two give materially different walls and gamma flips, so the reports
+# always print which one produced the numbers.
+GEX_OI_SOURCE = "B3_HISTORY"
+GEX_RTD_CHAIN_PATH = os.path.join(
+    os.environ.get("APPDATA", ""), "MetaQuotes", "Terminal", "Common",
+    "Files", "bova11_options_chain.csv")
