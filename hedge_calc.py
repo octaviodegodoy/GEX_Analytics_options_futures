@@ -43,8 +43,7 @@ import b3_options_loader
 import get_b3_data
 import walls_export
 from constants import GEX_OI_SOURCE, GEX_RTD_CHAIN_PATH
-from kalman_price_mapper import (DEFAULT_LOT_SIZE, WIN_POINT_VALUE,
-                                 futures_delta_per_bova_point)
+from kalman_price_mapper import WIN_POINT_VALUE, futures_delta_per_bova_point
 
 STALE_AFTER_SECONDS = 180
 
@@ -128,19 +127,98 @@ def candidates(df, spot, side, max_dte, top,
     return c.sort_values(["dist", "DTE"]).head(top)
 
 
+TRADE_MODES = {0: "DISABLED", 1: "LONGONLY", 2: "SHORTONLY",
+               3: "CLOSEONLY", 4: "FULL"}
+MAX_QUOTE_SUBSCRIPTIONS = 12
+
+
+def enrich_tradability(mt5, cands, want_quotes=True, settle=1.5):
+    """Annotate each leg with what the broker will accept, dropping the rest.
+
+    Options are taken from COTAHIST, which lists what traded on B3 rather than
+    what this broker offers, so existence is checked per leg. The order step
+    comes from the symbol itself: assuming a 100-unit lot invents a rounding
+    residual that does not exist when volume_step is 1.
+
+    Quotes require the symbol in Market Watch. Only the shortlist is subscribed,
+    capped, and anything this function added is removed again -- mass selection
+    has frozen this terminal before, and a symbol the user already had stays.
+    """
+    rows, added = [], []
+    for _, r in cands.iterrows():
+        si = mt5.symbol_info(r["Ticker"])
+        if si is None:
+            continue                                  # not offered here
+        if si.trade_mode == 0:                        # SYMBOL_TRADE_MODE_DISABLED
+            continue
+        rows.append({"_si": si, **r.to_dict()})
+
+    if want_quotes:
+        for row in rows[:MAX_QUOTE_SUBSCRIPTIONS]:
+            si = row["_si"]
+            if not si.select and mt5.symbol_select(si.name, True):
+                added.append(si.name)
+        if added and settle > 0:
+            import time
+            time.sleep(settle)                        # let the first ticks arrive
+
+    out = []
+    for row in rows:
+        si = mt5.symbol_info(row["_si"].name) or row["_si"]
+        bid, ask = float(si.bid or 0.0), float(si.ask or 0.0)
+        mid = (bid + ask) / 2.0 if (bid > 0 and ask > 0) else 0.0
+        out.append({
+            **{k: v for k, v in row.items() if k != "_si"},
+            "mode": TRADE_MODES.get(si.trade_mode, str(si.trade_mode)),
+            "step": float(si.volume_step or 1.0),
+            "vol_min": float(si.volume_min or 1.0),
+            "bid": bid, "ask": ask,
+            "spread_pct": (100.0 * (ask - bid) / mid) if mid > 0 else float("nan"),
+        })
+
+    for name in added:                                 # leave Market Watch as found
+        mt5.symbol_select(name, False)
+
+    return pd.DataFrame(out), len(cands) - len(out)
+
+
+def cross_cost(row, size):
+    """What crossing the spread on ``size`` units costs, against mid.
+
+    With volume_step 1 every candidate sizes to within a few centavos of
+    neutral, so the residual no longer separates them and ranking by it picks
+    a leg at random -- on the first live run that handed back the widest
+    spread in the table. This is the cost that actually differs.
+    """
+    bid, ask = float(row.get("bid", 0.0) or 0.0), float(row.get("ask", 0.0) or 0.0)
+    if bid <= 0 or ask <= 0 or ask < bid:
+        return float("nan")
+    return size * (ask - bid) / 2.0
+
+
 def size_table(cands, futures_delta, lot_size):
-    """Shares, tradeable lots and what is left over at that size."""
+    """Shares needed, the size the broker will accept, and the leftover delta.
+
+    ``lot_size`` overrides the order step; when it is 0 each leg uses its own
+    ``volume_step`` from the terminal, which is 1 for BOVA11 options at XP.
+    """
     rows = []
     for _, r in cands.iterrows():
         d = abs(float(r["Delta"]))
         shares = futures_delta / d
-        lots = int(round(shares / lot_size)) if lot_size else 0
-        traded = lots * lot_size if lot_size else int(round(shares))
+        # the broker's own order step, unless overridden
+        step = lot_size if lot_size else float(r.get("step", 1.0) or 1.0)
+        lots = int(round(shares / step)) if step else 0
+        traded = lots * step if step else round(shares)
+        traded = max(traded, float(r.get("vol_min", 0.0) or 0.0))
         residual = futures_delta - traded * d
         rows.append({
             "ticker": r["Ticker"], "strike": float(r["Strike"]), "dte": int(r["DTE"]),
             "delta": float(r["Delta"]), "iv": float(r["IV"]),
+            "bid": r.get("bid", float("nan")), "ask": r.get("ask", float("nan")),
+            "spread_pct": r.get("spread_pct", float("nan")),
             "shares": shares, "lots": lots, "tradeable": traded,
+            "cross_brl": cross_cost(r, traded),
             "residual_brl": residual,
             "residual_pct": 100.0 * residual / futures_delta if futures_delta else np.nan,
         })
@@ -163,8 +241,11 @@ def main(argv=None):
                          "hedges like stock and is thin on B3)")
     ap.add_argument("--min-delta", type=float, default=DELTA_MIN,
                     help="narrowest |delta| to consider (default 0.02)")
-    ap.add_argument("--lot-size", type=int, default=DEFAULT_LOT_SIZE,
-                    help="shares per option lot (0 to size in shares)")
+    ap.add_argument("--lot-size", type=int, default=0,
+                    help="override the broker's order step (0: use volume_step "
+                         "from the symbol, which is 1 for BOVA11 options at XP)")
+    ap.add_argument("--no-quotes", action="store_true",
+                    help="skip subscribing the shortlist for live bid/ask")
     ap.add_argument("--oi-source", default=None, help="b3 | rtd (default: constants)")
     ap.add_argument("--chain", default=None, help="chain file for the rtd source")
     a = ap.parse_args(argv)
@@ -237,21 +318,45 @@ def main(argv=None):
             print(f"             ({excluded} deeper leg(s) past |delta| "
                   f"{a.max_delta:.2f} left out)")
 
+        cands, dropped = enrich_tradability(mt5, cands, want_quotes=not a.no_quotes)
+        if dropped:
+            print(f"             ({dropped} leg(s) not offered or not tradeable here)")
+        if cands.empty:
+            print(f"\n[X] none of the {side} legs are tradeable at this broker")
+            return 2
+
         t = size_table(cands, futures_delta, a.lot_size)
         print()
         print(f"{'ticker':<12}{'strike':>8}{'dte':>5}{'delta':>8}{'IV':>7}"
-              f"{'shares':>9}{'lots':>6}{'trade':>8}{'residual':>11}{'':>3}")
+              f"{'bid':>7}{'ask':>7}{'spr%':>7}{'size':>8}{'cross R$':>10}"
+              f"{'resid':>8}")
         for _, r in t.iterrows():
+            q = (f"{r.bid:>7.2f}{r.ask:>7.2f}{r.spread_pct:>6.1f}%"
+                 if np.isfinite(r.spread_pct) else f"{'-':>7}{'-':>7}{'-':>7}")
+            x = (f"{r.cross_brl:>10,.0f}" if np.isfinite(r.cross_brl)
+                 else f"{'-':>10}")
             print(f"{r.ticker:<12}{r.strike:>8.2f}{r.dte:>5.0f}{r.delta:>8.3f}"
-                  f"{r.iv * 100:>6.1f}%{r.shares:>9,.0f}{r.lots:>6.0f}"
-                  f"{r.tradeable:>8,.0f}{r.residual_brl:>+9,.1f} "
-                  f"{r.residual_pct:>+5.1f}%")
+                  f"{r.iv * 100:>6.1f}%{q}{r.tradeable:>8,.0f}{x}"
+                  f"{r.residual_pct:>+7.1f}%")
 
-        best = t.iloc[t["residual_pct"].abs().argsort().iloc[0]]
+        # A leg is only a candidate if it actually lands near neutral; among
+        # those, the one that is cheapest to cross wins.
+        near = t[t["residual_pct"].abs() <= 1.0]
+        pool = near if (len(near) and near["cross_brl"].notna().any()) else t
+        key = ("cross_brl" if pool["cross_brl"].notna().any()
+               else "residual_pct")
+        best = pool.iloc[pool[key].abs().argsort().iloc[0]]
         print()
-        print(f"closest fit: {best.ticker} at {best.lots:.0f} lot(s) "
-              f"({best.tradeable:,.0f} shares), leaving R${best.residual_brl:+,.1f} "
-              f"of delta, {best.residual_pct:+.1f}% of the futures leg.")
+        print(f"cheapest fit: {best.ticker}, {best.tradeable:,.0f} units, "
+              f"leaving R${best.residual_brl:+,.1f} of delta "
+              f"({best.residual_pct:+.1f}% of the futures leg).")
+        if np.isfinite(best.cross_brl):
+            print(f"             crossing its {best.spread_pct:.1f}% spread costs "
+                  f"about R${best.cross_brl:,.0f}; premium at the offer is "
+                  f"R${best.tradeable * best.ask:,.0f}.")
+        else:
+            print("             no live quote for it, so entry cost is unknown "
+                  "(run without --no-quotes during market hours).")
         print()
         print("This is a sizing calculation at one instant. Option delta moves with "
               "spot, so a hedge set here does not stay neutral. No order was placed "

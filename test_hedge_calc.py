@@ -188,5 +188,126 @@ src = open("hedge_calc.py", encoding="utf-8").read()
 check("no order_send anywhere", "order_send" in src, False)
 check("no gex_monitor import", "gex_monitor" in src, False)
 
+# ------------------------------------------------- broker availability stub
+class _Opt:
+    """A symbol as the terminal reports it."""
+    def __init__(self, name, trade_mode=4, select=False, bid=0.0, ask=0.0,
+                 volume_step=1.0, volume_min=1.0):
+        self.name, self.trade_mode, self.select = name, trade_mode, select
+        self.bid, self.ask = bid, ask
+        self.volume_step, self.volume_min = volume_step, volume_min
+        self.last = 0.0
+        self.trade_tick_value, self.trade_tick_size = 1.0, 5.0
+
+
+class BrokerMT5:
+    """Only the symbols given exist; quotes appear once a symbol is selected."""
+    def __init__(self, syms, quotes=None):
+        self._s = {o.name: o for o in syms}
+        self._q = quotes or {}
+        self.selected, self.unselected = [], []
+
+    def symbol_info(self, name):
+        return self._s.get(name)
+
+    def symbol_select(self, name, on):
+        o = self._s.get(name)
+        if o is None:
+            return False
+        o.select = on
+        (self.selected if on else self.unselected).append(name)
+        if on and name in self._q:
+            o.bid, o.ask = self._q[name]
+        return True
+
+
+def _cands(*tickers):
+    return pd.DataFrame({
+        "Ticker": list(tickers),
+        "Tipo": ["PUT"] * len(tickers),
+        "Strike": [175.0] * len(tickers),
+        "Delta": [-0.45] * len(tickers),
+        "IV": [0.34] * len(tickers),
+        "DTE": [4] * len(tickers),
+    })
+
+
+print("\n16. legs the broker does not offer are dropped")
+m = BrokerMT5([_Opt("BOVAX175W1"), _Opt("BOVAX175W2")])
+got, dropped = hc.enrich_tradability(m, _cands("BOVAX175W1", "GHOST", "BOVAX175W2"),
+                                     want_quotes=False)
+check("two legs survive", len(got), 2)
+check("and the missing one is counted", dropped, 1)
+check("the ghost is gone", "GHOST" in set(got.Ticker), False)
+
+print("\n17. a symbol with trading disabled is dropped too")
+m = BrokerMT5([_Opt("LIVE"), _Opt("DEAD", trade_mode=0)])
+got, dropped = hc.enrich_tradability(m, _cands("LIVE", "DEAD"), want_quotes=False)
+check("only the tradeable leg", list(got.Ticker), ["LIVE"])
+check("counted as dropped", dropped, 1)
+
+print("\n18. the order step comes from the symbol, not a 100-lot assumption")
+# XP reports volume_step 1 and trade_contract_size 1.00 for BOVA11 options, so
+# the hedge can be sized exactly instead of rounded to a hundred.
+m = BrokerMT5([_Opt("STEP1", volume_step=1.0), _Opt("STEP100", volume_step=100.0)])
+got, _ = hc.enrich_tradability(m, _cands("STEP1", "STEP100"), want_quotes=False)
+check("step read per leg", list(got.step), [1.0, 100.0])
+t = hc.size_table(got, 195.0, 0)              # 195 / 0.45 = 433.3 shares
+check("step 1 sizes to the share", float(t.tradeable.iloc[0]), 433.0)
+check("step 100 still rounds", float(t.tradeable.iloc[1]), 400.0)
+check("and the exact size leaves almost nothing",
+      abs(float(t.residual_pct.iloc[0])) < 0.2, True)
+
+print("\n19. an explicit --lot-size still overrides the broker")
+t = hc.size_table(got, 195.0, 100)
+check("both legs round to 100", list(t.tradeable), [400.0, 400.0])
+
+print("\n20. never size below the symbol's minimum volume")
+m = BrokerMT5([_Opt("TINY", volume_step=100.0, volume_min=100.0)])
+got, _ = hc.enrich_tradability(m, _cands("TINY"), want_quotes=False)
+t = hc.size_table(got, 1.0, 0)                # 1 / 0.45 = 2.2 shares, rounds to 0
+check("floored at volume_min", float(t.tradeable.iloc[0]), 100.0)
+
+print("\n21. quotes are fetched by selecting, and Market Watch is left as found")
+m = BrokerMT5([_Opt("WANTED"), _Opt("ALREADY", select=True, bid=1.80, ask=1.90)],
+              quotes={"WANTED": (1.86, 1.93)})
+got, _ = hc.enrich_tradability(m, _cands("WANTED", "ALREADY"),
+                               want_quotes=True, settle=0)
+check("only the unselected leg was subscribed", m.selected, ["WANTED"])
+check("and it was unsubscribed again", m.unselected, ["WANTED"])
+check("the leg the user already had is untouched",
+      m.symbol_info("ALREADY").select, True)
+check("bid picked up", float(got.set_index("Ticker").bid["WANTED"]), 1.86)
+check("spread in percent of mid",
+      float(got.set_index("Ticker").spread_pct["WANTED"]), 3.6939, tol=0.001)
+
+print("\n22. --no-quotes subscribes nothing")
+m = BrokerMT5([_Opt("Q1")], quotes={"Q1": (1.0, 1.1)})
+got, _ = hc.enrich_tradability(m, _cands("Q1"), want_quotes=False)
+check("nothing selected", m.selected, [])
+check("spread unknown rather than invented",
+      bool(np.isnan(float(got.spread_pct.iloc[0]))), True)
+
+print("\n23. the subscription burst is capped")
+# Mass selection has frozen this terminal before, so only the shortlist goes in.
+many = [_Opt("S%02d" % i) for i in range(40)]
+m = BrokerMT5(many)
+hc.enrich_tradability(m, _cands(*[o.name for o in many]), want_quotes=True, settle=0)
+check("at most MAX_QUOTE_SUBSCRIPTIONS", len(m.selected),
+      hc.MAX_QUOTE_SUBSCRIPTIONS)
+check("every one of them released", sorted(m.unselected), sorted(m.selected))
+
+print("\n24. a one-sided quote is not reported as a spread")
+m = BrokerMT5([_Opt("BIDONLY", select=True, bid=1.80, ask=0.0)])
+got, _ = hc.enrich_tradability(m, _cands("BIDONLY"), want_quotes=True, settle=0)
+check("no spread from a missing ask",
+      bool(np.isnan(float(got.spread_pct.iloc[0]))), True)
+
+print("\n25. crossing cost is half the spread times the size")
+check("1.89/1.96 on 2,184", hc.cross_cost({"bid": 1.89, "ask": 1.96}, 2184), 76.44, tol=0.01)
+check("no ask means unknown", bool(np.isnan(hc.cross_cost({"bid": 1.89, "ask": 0.0}, 100))), True)
+check("crossed book means unknown", bool(np.isnan(hc.cross_cost({"bid": 2.0, "ask": 1.9}, 100))), True)
+check("no quote fields at all", bool(np.isnan(hc.cross_cost({}, 100))), True)
+
 print("\n" + ("ALL PASS" if not fails else "FAILURES: " + ", ".join(fails)))
 sys.exit(1 if fails else 0)
