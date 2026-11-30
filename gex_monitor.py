@@ -33,7 +33,9 @@ from constants import (
     GEX_PRE_TRADE_REFRESH_MIN,
     GEX_REQUIRE_5M_CONFIRMATION, GEX_CONFIRMATION_MINUTES,
     GEX_NEUTRAL_ONLY, GEX_NEUTRAL_MAX_FLIP_DISTANCE_PCT,
+    GEX_DELTA_NEUTRAL_HEDGE, GEX_HEDGE_MAX_SPREAD_PCT,
 )
+import gex_hedge
 from gex_utils import generate_gex_trade_signals, signal_requires_neutral_filter
 from gex_zones import (
     nearest_support_resistance,
@@ -348,6 +350,10 @@ async def monitor_gex_entries(mt5_conn, win_symbol, win_mapper,
     _confirm_ticks = max(1, int(math.ceil((GEX_CONFIRMATION_MINUTES * 60) / max(GEX_MONITOR_INTERVAL, 1))))
     print(f"  5m Confirmation: {'On' if GEX_REQUIRE_5M_CONFIRMATION else 'Off'} ({_confirm_ticks} ticks)")
     print(f"  Neutral Setup Only: {'On' if GEX_NEUTRAL_ONLY else 'Off'} (<= {GEX_NEUTRAL_MAX_FLIP_DISTANCE_PCT:.2%} from flip)")
+    print(f"  Delta-Neutral Hedge: "
+          + (f"On (BOVA11 puts for longs, calls for shorts; "
+             f"max spread {GEX_HEDGE_MAX_SPREAD_PCT:.0f}%)"
+             if GEX_DELTA_NEUTRAL_HEDGE else "Off"))
     print(f"{'='*75}")
     print(f"  Press Ctrl+C to stop monitoring.\n")
 
@@ -394,6 +400,11 @@ async def monitor_gex_entries(mt5_conn, win_symbol, win_mapper,
                 except Exception as e:
                     ts_now = _dt.now().strftime("%H:%M:%S")
                     print(f"[{ts_now}] [PRE-TRADE] Refresh failed: {e} — keeping old levels")
+
+            # Hedge legs follow their WIN side: once a side has no GEX position
+            # (stop, target, trail, manual close), its options are sold.
+            if GEX_DELTA_NEUTRAL_HEDGE:
+                gex_hedge.reconcile(_mt5, win_symbol, GEX_MAGIC_NUMBER)
 
             # Stop when both sides executed and no open GEX positions remain
             if buy_executed and sell_executed:
@@ -525,6 +536,8 @@ async def monitor_gex_entries(mt5_conn, win_symbol, win_mapper,
                     ts_eow = _dt.now().strftime("%H:%M:%S")
                     print(f"\n[{ts_eow}] [EOW] Trade window ended ({GEX_TRADE_WINDOW_END}) — "
                           f"no open GEX positions, stopping monitor.")
+                if GEX_DELTA_NEUTRAL_HEDGE:
+                    gex_hedge.close_hedges(_mt5, None, "end of window")
                 break
 
             # --- Execute BUY ---
@@ -560,17 +573,25 @@ async def monitor_gex_entries(mt5_conn, win_symbol, win_mapper,
                     print(f"\n[GEX Monitor] *** BUY TRIGGERED @ {tick.ask:.0f} | {vol} contracts "
                           f"(budget R${margin_budget:,.2f} [{GEX_MARGIN_FREE_PCT:.1%} free], margin R${total_margin:,.2f}, "
                           f"SL {sl_price:.0f}, TP {tp_price:.0f}, risk R${risk_r:,.2f}) ***")
-                    result = mt5_conn.place_order(
-                        symbol=win_symbol,
-                        order_type=_mt5.ORDER_TYPE_BUY,
-                        volume=float(vol),
-                        price=tick.ask,
-                        deviation=GEX_ORDER_DEVIATION,
-                        comment=f"GEX BUY {vol}x PutWall {put_wall:.2f}",
-                        magic=GEX_MAGIC_NUMBER,
-                        sl=sl_price,
-                        tp=tp_price,
-                    )
+                    # Delta-neutral mode: plan the option leg first, and do not
+                    # send the WIN order at all if no acceptable leg exists.
+                    _hedge_plan, _hedge_why = gex_hedge.plan_if_enabled(
+                        _mt5, win_symbol, float(vol), True)
+                    if GEX_DELTA_NEUTRAL_HEDGE and _hedge_plan is None:
+                        print(f"[GEX Hedge] BUY not sent: {_hedge_why}")
+                        result = None
+                    else:
+                        result = mt5_conn.place_order(
+                            symbol=win_symbol,
+                            order_type=_mt5.ORDER_TYPE_BUY,
+                            volume=float(vol),
+                            price=tick.ask,
+                            deviation=GEX_ORDER_DEVIATION,
+                            comment=f"GEX BUY {vol}x PutWall {put_wall:.2f}",
+                            magic=GEX_MAGIC_NUMBER,
+                            sl=sl_price,
+                            tp=tp_price,
+                        )
                     _entry_budget = margin_budget
                     if result is not None and hasattr(result, 'retcode') and result.retcode == _mt5.TRADE_RETCODE_DONE:
                         buy_executed = True
@@ -586,6 +607,14 @@ async def monitor_gex_entries(mt5_conn, win_symbol, win_mapper,
                         _dca1_step = margin_budget * GEX_DCA_LOSS_STEP_PCT
                         _pnl_pt = vol * (tick_val / tick_sz) if tick_sz > 0 else 0
                         _log_first_dca(True, tick.ask, tick_sz, _pnl_pt, _dca1_step)
+                        if _hedge_plan is not None and not gex_hedge.after_fill(
+                                _mt5, _hedge_plan, float(vol), True, win_symbol,
+                                result.order, GEX_MAGIC_NUMBER, GEX_ORDER_DEVIATION,
+                                "BUY"):
+                            # Unwound because the leg did not fill. The entry
+                            # already paid a spread, so this side stays done
+                            # for the session rather than retrying into it.
+                            trail_buy = None
                         print()
                     else:
                         # Order did NOT fill. Do NOT mark buy_executed so the
@@ -628,17 +657,25 @@ async def monitor_gex_entries(mt5_conn, win_symbol, win_mapper,
                     print(f"\n[GEX Monitor] *** SELL TRIGGERED @ {tick.bid:.0f} | {vol} contracts "
                           f"(budget R${margin_budget:,.2f} [{GEX_MARGIN_FREE_PCT:.1%} free], margin R${total_margin:,.2f}, "
                           f"SL {sl_price:.0f}, TP {tp_price:.0f}, risk R${risk_r:,.2f}) ***")
-                    result = mt5_conn.place_order(
-                        symbol=win_symbol,
-                        order_type=_mt5.ORDER_TYPE_SELL,
-                        volume=float(vol),
-                        price=tick.bid,
-                        deviation=GEX_ORDER_DEVIATION,
-                        comment=f"GEX SELL {vol}x CallWall {call_wall:.2f}",
-                        magic=GEX_MAGIC_NUMBER,
-                        sl=sl_price,
-                        tp=tp_price,
-                    )
+                    # Delta-neutral mode: plan the option leg first, and do not
+                    # send the WIN order at all if no acceptable leg exists.
+                    _hedge_plan, _hedge_why = gex_hedge.plan_if_enabled(
+                        _mt5, win_symbol, float(vol), False)
+                    if GEX_DELTA_NEUTRAL_HEDGE and _hedge_plan is None:
+                        print(f"[GEX Hedge] SELL not sent: {_hedge_why}")
+                        result = None
+                    else:
+                        result = mt5_conn.place_order(
+                            symbol=win_symbol,
+                            order_type=_mt5.ORDER_TYPE_SELL,
+                            volume=float(vol),
+                            price=tick.bid,
+                            deviation=GEX_ORDER_DEVIATION,
+                            comment=f"GEX SELL {vol}x CallWall {call_wall:.2f}",
+                            magic=GEX_MAGIC_NUMBER,
+                            sl=sl_price,
+                            tp=tp_price,
+                        )
                     _entry_budget = margin_budget
                     if result is not None and hasattr(result, 'retcode') and result.retcode == _mt5.TRADE_RETCODE_DONE:
                         sell_executed = True
@@ -654,6 +691,14 @@ async def monitor_gex_entries(mt5_conn, win_symbol, win_mapper,
                         _dca1_step = margin_budget * GEX_DCA_LOSS_STEP_PCT
                         _pnl_pt = vol * (tick_val / tick_sz) if tick_sz > 0 else 0
                         _log_first_dca(False, tick.bid, tick_sz, _pnl_pt, _dca1_step)
+                        if _hedge_plan is not None and not gex_hedge.after_fill(
+                                _mt5, _hedge_plan, float(vol), False, win_symbol,
+                                result.order, GEX_MAGIC_NUMBER, GEX_ORDER_DEVIATION,
+                                "SELL"):
+                            # Unwound because the leg did not fill. The entry
+                            # already paid a spread, so this side stays done
+                            # for the session rather than retrying into it.
+                            trail_sell = None
                         print()
                     else:
                         # Order did NOT fill. Keep sell_executed False so the
@@ -846,17 +891,33 @@ async def monitor_gex_entries(mt5_conn, win_symbol, win_mapper,
                           f"@ {dca_price:.0f} | loss R${loss_r:,.2f} | +{dca_vol} contracts "
                           f"| new SL {new_sl:.0f} (risk capped R${risk_r:,.2f})")
                     wall_label = trail.get('wall', 'Wall')
-                    dca_result = mt5_conn.place_order(
-                        symbol=win_symbol,
-                        order_type=dca_type,
-                        volume=float(dca_vol),
-                        price=dca_price,
-                        deviation=GEX_ORDER_DEVIATION,
-                        comment=f"GEX DCA#{dca_n} {wall_label}",
-                        magic=GEX_MAGIC_NUMBER,
-                        sl=new_sl,
-                        tp=dca_tp,
-                    )
+                    _dca_plan, _dca_why = gex_hedge.plan_if_enabled(
+                        _mt5, win_symbol, float(dca_vol), is_buy)
+                    if GEX_DELTA_NEUTRAL_HEDGE and _dca_plan is None:
+                        print(f"[{ts_now}] [GEX Hedge] DCA not sent: {_dca_why}")
+                        dca_result = None
+                    else:
+                        dca_result = mt5_conn.place_order(
+                            symbol=win_symbol,
+                            order_type=dca_type,
+                            volume=float(dca_vol),
+                            price=dca_price,
+                            deviation=GEX_ORDER_DEVIATION,
+                            comment=f"GEX DCA#{dca_n} {wall_label}",
+                            magic=GEX_MAGIC_NUMBER,
+                            sl=new_sl,
+                            tp=dca_tp,
+                        )
+                    if (_dca_plan is not None and dca_result is not None
+                            and getattr(dca_result, 'retcode', None) == _mt5.TRADE_RETCODE_DONE
+                            and not gex_hedge.after_fill(
+                                _mt5, _dca_plan, float(dca_vol), is_buy, win_symbol,
+                                dca_result.order, GEX_MAGIC_NUMBER, GEX_ORDER_DEVIATION,
+                                f"DCA#{dca_n}")):
+                        # The add was unwound, so the averaged entry and stop
+                        # must not be updated as if it stood.
+                        trail['_dca_cooldown'] = _dt.now()
+                        break
                     if dca_result is not None and hasattr(dca_result, 'retcode') and dca_result.retcode == _mt5.TRADE_RETCODE_DONE:
                         trail['dca_count'] += 1
                         new_total_vol = total_vol + dca_vol
@@ -925,5 +986,7 @@ async def monitor_gex_entries(mt5_conn, win_symbol, win_mapper,
     except KeyboardInterrupt:
         print(f"\n[GEX Monitor] Stopped by user after {tick_count} ticks.")
 
+    if GEX_DELTA_NEUTRAL_HEDGE:
+        gex_hedge.reconcile(_mt5, win_symbol, GEX_MAGIC_NUMBER)
     print(f"[GEX Monitor] Session ended. BUY={'DONE' if buy_executed else 'PENDING'} | "
           f"SELL={'DONE' if sell_executed else 'PENDING'}")

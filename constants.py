@@ -107,3 +107,44 @@ GEX_WALLS_OUT = os.path.join(
 # structure moved, split into OI-driven / mechanical (spot + time) / IV-driven.
 # Needs two sessions of the same size source before it reports anything.
 GEX_WRITE_SNAPSHOT = True
+
+# --- Delta-neutral hedged orders -------------------------------------------
+# When True, every WIN order the GEX monitor sends (entries and DCA adds) is
+# paired with a BOVA11 option leg sized to cancel its delta: long WIN buys
+# puts, short WIN buys calls. The leg is chosen exactly as hedge_calc.py
+# chooses it -- legs XP offers in MT5, |delta| inside 0.02..0.75, sized by the
+# symbol's own volume step, cheapest to cross -- and the options are only ever
+# BOUGHT, so the hedge cannot add unlimited risk.
+#
+# Order of operations, so an unhedged position never stands:
+#   1. plan the hedge (read-only); if no acceptable leg, the WIN order is not sent
+#   2. send the WIN order
+#   3. buy the option leg, fill-or-kill
+#   4. if that fails and GEX_HEDGE_UNWIND_ON_FAIL, close the WIN order just opened
+# Hedge legs are closed when their WIN side has no GEX position left (stop,
+# target, end of window). The hedge is set at entry and NOT rebalanced as
+# option delta drifts with spot.
+# Has no effect unless GEX_SEND_ORDERS and GEX_MONITOR_ENABLED are also True.
+GEX_DELTA_NEUTRAL_HEDGE = False
+GEX_HEDGE_MAGIC_NUMBER = 345348     # separate magic so hedge legs are identifiable
+GEX_HEDGE_MAX_SPREAD_PCT = 10.0     # refuse a leg whose bid-ask exceeds this % of mid
+GEX_HEDGE_MAX_DTE = 60              # furthest option expiry to hedge with (days)
+GEX_HEDGE_DEVIATION = 5             # option price deviation allowed (points of R$0.01)
+GEX_HEDGE_UNWIND_ON_FAIL = True     # close the WIN order if its hedge does not fill
+
+# --- Hedging WIN orders placed by hand ---------------------------------------
+# manual_hedge_watcher.py applies the same hedge to WIN positions you open from
+# the MT5 window (magic 0), while GEX_DELTA_NEUTRAL_HEDGE is True. It has to be
+# running: python manual_hedge_watcher.py  (add --dry-run to log without sending).
+# Your order is already filled when the watcher sees it, so it cannot refuse to
+# send it; if no acceptable leg exists or the leg does not fill:
+#   "warn"  - keep your position, log it as UNHEDGED, retry every RETRY_S seconds
+#   "close" - close your WIN position
+# Legs are sold when you close the WIN position, and trimmed in proportion when
+# you close part of it. Positions already open when the watcher starts are left
+# alone unless it is started with --include-existing.
+GEX_MANUAL_HEDGE_MAGIC = 345349     # own magic: the monitor never closes these legs
+GEX_MANUAL_HEDGE_MAGICS = (0,)      # WIN positions with these magics count as manual
+GEX_MANUAL_HEDGE_ON_FAIL = "warn"   # "warn" or "close"
+GEX_MANUAL_HEDGE_RETRY_S = 60       # seconds between attempts on an unhedged position
+GEX_MANUAL_HEDGE_POLL_S = 2         # how often the watcher checks positions

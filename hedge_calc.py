@@ -21,9 +21,8 @@ every hedge by about two orders of magnitude.
 
 Three things the output deliberately makes hard to ignore:
 
-* **The residual.** Options trade in lots of 100, so an exact hedge is rarely
-  available. The table shows what is actually left over at the tradeable size,
-  not just the unrounded share count.
+* **The residual.** Sizes use each leg's own volume step from the terminal
+  (1 option at XP), and the table shows what is left over at that size.
 * **Spot staleness.** If BOVA11 has not traded recently while WIN has, the
   WIN/BOVA11 ratio is measured against a stale denominator and every ratio
   below is wrong. This cost a real measurement earlier, so it is checked.
@@ -218,11 +217,77 @@ def size_table(cands, futures_delta, lot_size):
             "bid": r.get("bid", float("nan")), "ask": r.get("ask", float("nan")),
             "spread_pct": r.get("spread_pct", float("nan")),
             "shares": shares, "lots": lots, "tradeable": traded,
+            "step": step, "vol_min": float(r.get("vol_min", 0.0) or 0.0),
             "cross_brl": cross_cost(r, traded),
             "residual_brl": residual,
             "residual_pct": 100.0 * residual / futures_delta if futures_delta else np.nan,
         })
     return pd.DataFrame(rows)
+
+
+def pick_best(t, near_pct=1.0):
+    """The leg to use from a size_table.
+
+    A leg is only a candidate if it lands near neutral; among those, the one
+    cheapest to cross wins. Without quotes, fall back to the smallest residual.
+    """
+    near = t[t["residual_pct"].abs() <= near_pct]
+    pool = near if (len(near) and near["cross_brl"].notna().any()) else t
+    key = "cross_brl" if pool["cross_brl"].notna().any() else "residual_pct"
+    return pool.iloc[pool[key].abs().argsort().iloc[0]]
+
+
+def plan_hedge(mt5, win_symbol, contracts, win_is_long, chain=None,
+               beta=DEFAULT_BETA, max_dte=60, top=6,
+               delta_min=DELTA_MIN, delta_max=DELTA_MAX, settle=1.5):
+    """Choose the option leg and size that neutralise a WIN position.
+
+    Read-only, like the rest of this module: it returns a plan, and whoever
+    holds it decides whether to send anything. Returns ``(plan, None)`` or
+    ``(None, reason)``.
+
+    ``delta_per_contract`` lets the caller re-size for the volume that actually
+    filled without planning again.
+    """
+    try:
+        px = _resolve_prices(mt5, win_symbol, "BOVA11")
+    except RuntimeError as exc:
+        return None, str(exc)
+    if px["stale"]:
+        return None, (f"BOVA11 last traded {px['bova_age']:.0f}s ago, "
+                      f"so the WIN/BOVA11 ratio is stale")
+    if chain is None:
+        chain = b3_options_loader.load_b3_options_data("BOVA11", px["bova"])
+    if chain is None or chain.empty:
+        return None, "no option chain available"
+
+    side = "put" if win_is_long else "call"
+    per_contract = futures_delta_per_bova_point(
+        1.0, beta, px["win"], px["bova"], px["point_value"])
+    fd = per_contract * contracts
+
+    c = candidates(chain, px["bova"], side, max_dte, top, delta_min, delta_max)
+    if c.empty:
+        return None, (f"no {side} legs with DTE <= {max_dte} and "
+                      f"{delta_min:.2f} <= |delta| <= {delta_max:.2f}")
+    c, _ = enrich_tradability(mt5, c, want_quotes=True, settle=settle)
+    if c.empty:
+        return None, f"none of the {side} legs are tradeable at this broker"
+
+    t = size_table(c, fd, 0)
+    best = pick_best(t)
+    return {
+        "ticker": best.ticker, "side": side, "strike": float(best.strike),
+        "dte": int(best.dte), "delta": float(best.delta), "iv": float(best.iv),
+        "units": float(best.tradeable), "step": float(best.step),
+        "vol_min": float(best.vol_min),
+        "bid": float(best.bid), "ask": float(best.ask),
+        "spread_pct": float(best.spread_pct),
+        "residual_pct": float(best.residual_pct),
+        "futures_delta": fd, "delta_per_contract": per_contract,
+        "win_contracts": float(contracts), "beta": beta,
+        "win": px["win"], "bova": px["bova"],
+    }, None
 
 
 def main(argv=None):
@@ -339,13 +404,7 @@ def main(argv=None):
                   f"{r.iv * 100:>6.1f}%{q}{r.tradeable:>8,.0f}{x}"
                   f"{r.residual_pct:>+7.1f}%")
 
-        # A leg is only a candidate if it actually lands near neutral; among
-        # those, the one that is cheapest to cross wins.
-        near = t[t["residual_pct"].abs() <= 1.0]
-        pool = near if (len(near) and near["cross_brl"].notna().any()) else t
-        key = ("cross_brl" if pool["cross_brl"].notna().any()
-               else "residual_pct")
-        best = pool.iloc[pool[key].abs().argsort().iloc[0]]
+        best = pick_best(t)
         print()
         print(f"cheapest fit: {best.ticker}, {best.tradeable:,.0f} units, "
               f"leaving R${best.residual_brl:+,.1f} of delta "

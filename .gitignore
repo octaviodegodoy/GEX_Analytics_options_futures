@@ -10,3 +10,7 @@ cvd_state_episodes.csv
 
 # Generated RTD workbook - rebuilt per expiry by generate_rtd_excel_from_b3.py
 RTD_OI_*_from_B3.xlsx
+
+# manual hedge watcher state (live positions)
+manual_hedge_state.json
+manual_hedge_state.json.tmp
