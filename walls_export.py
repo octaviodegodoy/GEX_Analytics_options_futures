@@ -18,6 +18,10 @@ Contract with the indicator (``LoadWalls`` / ``EvalBar``), all of it load-bearin
 * ``oi_call`` / ``oi_put`` are **strikes**, not contract counts: the peak-size
   call strike above spot and put strike below it. The indicator draws them as
   price lines, so a contract count there would put a line off the chart.
+* ``zone_call`` / ``zone_put`` are the NEAREST significant strikes either side
+  of spot, as opposed to the heaviest. Under OI weighting the walls land on
+  far round strikes, several percent away, which no intraday proximity band
+  can reach; these give the CVD classifier levels price actually trades into.
 * ``call_wall`` and ``put_wall`` must both be > 0 or ``LoadWalls`` returns false
   and every bar classifies as ST_NONE.
 * ``date`` is parsed with ``StringToTime``, so it must be ``YYYY.MM.DD``, and
@@ -38,7 +42,8 @@ import numpy as np
 DEFAULT_WALLS_FILENAME = "gex_walls.csv"
 
 # Keys GexWallCVD.mq5 actually looks at, in the order we write them.
-_INDICATOR_KEYS = ("date", "call_wall", "put_wall", "flip", "oi_call", "oi_put")
+_INDICATOR_KEYS = ("date", "call_wall", "put_wall", "flip", "oi_call", "oi_put",
+                   "zone_call", "zone_put")
 
 
 def default_walls_path() -> str:
@@ -84,8 +89,27 @@ def peak_size_strikes(df, spot):
     return oi_call, oi_put
 
 
+def nearest_zone_strikes(resist_zones, support_zones, spot):
+    """``(zone_call, zone_put)``: the closest significant strike each side of spot.
+
+    Takes the frames the report already builds. Nearest, not heaviest -- the
+    heaviest is what ``call_wall``/``put_wall`` already carry, and under OI
+    weighting that is usually too far away to trade against.
+    """
+    def nearest(frame, above):
+        if frame is None or getattr(frame, "empty", True):
+            return float("nan")
+        s = frame["Strike"].astype(float)
+        side = s[s > spot] if above else s[s < spot]
+        if side.empty:
+            return float("nan")
+        return float(side.iloc[(side - spot).abs().argsort().iloc[0]])
+    return nearest(resist_zones, True), nearest(support_zones, False)
+
+
 def build_walls_payload(call_wall, put_wall, flip, oi_call=None, oi_put=None,
-                        date=None, spot=None, expiry=None, weight=None) -> str:
+                        date=None, spot=None, expiry=None, weight=None,
+                        zone_call=None, zone_put=None) -> str:
     """Render the file body. Raises ValueError if the indicator would reject it."""
     for name, value in (("call_wall", call_wall), ("put_wall", put_wall)):
         if value is None or not np.isfinite(float(value)) or float(value) <= 0:
@@ -106,6 +130,8 @@ def build_walls_payload(call_wall, put_wall, flip, oi_call=None, oi_put=None,
         ("flip", _fmt(flip)),
         ("oi_call", _fmt(oi_call)),
         ("oi_put", _fmt(oi_put)),
+        ("zone_call", _fmt(zone_call)),
+        ("zone_put", _fmt(zone_put)),
     ]
     # Provenance: ignored by LoadWalls, but it makes the file self-describing
     # when someone opens it wondering which weighting produced these levels.

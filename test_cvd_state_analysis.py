@@ -234,5 +234,47 @@ check("oi_led counted", int(ab["n_oi_led"].iloc[0]), 3)
 check("no mechanical_led episodes", int(ab["n_mechanical_led"].iloc[0]), 0)
 check("p is nan with one empty bucket", bool(np.isnan(ab["p_permutation"].iloc[0])), True)
 
+
+# ------------------------------------------------- ragged logs and the p floor
+print("\n18. a log whose columns changed mid-file is still readable")
+rag = os.path.join(tempfile.mkdtemp(), "gex_cvd_states.csv")
+with open(rag, "w", encoding="latin-1") as fh:
+    # exactly what the live file looked like: a header from the build before
+    # `level` existed, then a row written by the build after it
+    fh.write(HEADER_X + "\n")
+    fh.write(row("2026.11.30 10:15:00", 2, "NO DEFENSE - dont catch")
+             + ";2026-12-04\n")
+    fh.write(row("2026.11.30 10:30:00", 1, "ABSORB LONG (A)")
+             + ";2026-12-04;zone\n")
+d = cs.read_log(rag)
+check("both rows survive", len(d), 2)
+check("the new column is named", "level" in d.columns, True)
+check("older row defaults to wall", d["level"].iloc[0], "wall")
+check("newer row keeps zone", d["level"].iloc[1], "zone")
+check("numbers still parse", float(d["close"].iloc[0]), 100000.0, tol=0)
+
+print("\n19. a short row is padded rather than dropped")
+rag2 = os.path.join(tempfile.mkdtemp(), "gex_cvd_states.csv")
+with open(rag2, "w", encoding="latin-1") as fh:
+    fh.write(HEADER_X + ";level\n")
+    # row stops short: no level field at all
+    fh.write(row("2026.11.30 10:15:00", 2, "NO DEFENSE - dont catch")
+             + ";2026-12-04\n")
+d2 = cs.read_log(rag2)
+check("row kept", len(d2), 1)
+check("missing level filled", d2["level"].iloc[0], "wall")
+
+print("\n20. the permutation floor exposes samples too small to mean anything")
+f_small = cs.permutation_floor(2, 6, draws=5000, seed=3)
+f_big = cs.permutation_floor(20, 20, draws=5000, seed=3)
+check("2 vs 6 cannot go below ~0.036", abs(f_small - 0.036) < 0.01, True)
+check("20 vs 20 can reach 0", f_big < 0.001, True)
+check("too few for a test at all -> nan", bool(np.isnan(cs.permutation_floor(1, 6))), True)
+# a maximally separated tiny sample lands exactly on its floor
+d_obs, p_obs = cs.permutation_p([1000.0, 1001.0],
+                                [-1000.0, -1001.0, -1002.0, -1003.0, -1004.0, -1005.0],
+                                n=5000, seed=3)
+check("observed p equals the floor", abs(p_obs - f_small) < 1e-9, True)
+
 print("\n" + ("ALL PASS" if not fails else "FAILURES: " + ", ".join(fails)))
 sys.exit(1 if fails else 0)

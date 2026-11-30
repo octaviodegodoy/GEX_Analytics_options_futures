@@ -211,6 +211,9 @@ def _compute_report(spot: float, oi_source: str = None, chain_path: str = None) 
 
     # Peak-size strikes, which the MT5 indicator draws as their own lines.
     oi_call_strike, oi_put_strike = walls_export.peak_size_strikes(df, spot)
+    # Nearest significant strikes: what the CVD classifier can actually reach.
+    zone_call, zone_put = walls_export.nearest_zone_strikes(
+        resist_zones, support_zones, spot)
     nearest_expiry = weekly[0]["friday_str"] if weekly else None
 
     return {
@@ -219,6 +222,8 @@ def _compute_report(spot: float, oi_source: str = None, chain_path: str = None) 
         "iv_label": iv_label,
         "oi_call_strike": oi_call_strike,
         "oi_put_strike": oi_put_strike,
+        "zone_call": zone_call,
+        "zone_put": zone_put,
         "nearest_expiry": nearest_expiry,
         "legs": df,
         "chain_path": chain_path if oi_mode == "RTD_CSV" else None,
@@ -265,6 +270,8 @@ def _print_report(report: dict) -> None:
     logger.info(f"Call Wall      : {_fmt_num(report['call_wall'])}")
     logger.info(f"Put Wall       : {_fmt_num(report['put_wall'])}")
     logger.info(f"Gamma Flip     : {_fmt_num(report['gamma_flip'])}")
+    logger.info(f"Nearest zones  : call {_fmt_num(report.get('zone_call'))}"
+                f"  put {_fmt_num(report.get('zone_put'))}")
     logger.info(f"Total GEX      : {_fmt_num(report['total_gex'])}")
     logger.info(f"Peak Strike    : {_fmt_num(report['peak_strike'])}")
     logger.info(f"Peak GEX       : {_fmt_num(report['peak_gex'])}")
@@ -386,6 +393,8 @@ def _publish_walls(report: dict, opts: dict) -> None:
             flip=report["gamma_flip"],
             oi_call=report.get("oi_call_strike"),
             oi_put=report.get("oi_put_strike"),
+            zone_call=report.get("zone_call"),
+            zone_put=report.get("zone_put"),
             spot=report["spot"],
             expiry=report.get("nearest_expiry"),
             weight=report.get("weight_label"),

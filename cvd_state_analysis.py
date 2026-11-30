@@ -53,18 +53,69 @@ NO_DEFENSE = (2, 6)
 
 
 # ------------------------------------------------------------------- the log
+def _read_ragged(path, known_cols) -> pd.DataFrame:
+    """Parse the ``;`` log by hand, tolerating a schema change mid-file.
+
+    The indicator appends to whatever is already there, so a build that adds a
+    column leaves a file whose header is narrower than its newer rows. Rows are
+    padded or labelled against the widest layout seen rather than rejected --
+    the bars recorded before the change are still observations.
+    """
+    with open(path, encoding="latin-1") as fh:
+        lines = [ln.rstrip("\r\n") for ln in fh if ln.strip()]
+    if not lines:
+        return pd.DataFrame(columns=known_cols)
+
+    header = [h.strip() for h in lines[0].split(";")]
+    rows = [ln.split(";") for ln in lines[1:]]
+    if not rows:
+        return pd.DataFrame(columns=header)
+
+    widest = max(len(header), max(len(r) for r in rows))
+    names = list(header)
+    # Name any column the header never knew about, using the canonical list
+    # where it lines up so a newer file reads back under the right labels.
+    for i in range(len(names), widest):
+        names.append(known_cols[i] if i < len(known_cols) else f"col{i}")
+
+    padded = [r + [None] * (widest - len(r)) if len(r) < widest else r[:widest]
+              for r in rows]
+    df = pd.DataFrame(padded, columns=names)
+
+    grew = sum(1 for r in rows if len(r) > len(header))
+    if grew:
+        print(f"[i] {grew} of {len(rows)} rows carry columns the header predates "
+              f"({', '.join(names[len(header):])}); read anyway")
+    for c in df.columns:
+        if c in ("time", "symbol", "state_name", "side", "walls_date",
+                 "walls_expiry", "level"):
+            continue
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    return df
+
+
 def read_log(path=None) -> pd.DataFrame:
     """Parse the indicator's state log. Empty frame when there is nothing yet."""
     path = path or DEFAULT_LOG
     cols = ["time", "symbol", "period_min", "state", "state_name", "side", "wall",
             "flip", "close", "high", "low", "dist", "dP", "dC", "thr", "sp",
-            "atr", "cvd", "k", "walls_date", "walls_expiry"]
+            "atr", "cvd", "k", "walls_date", "walls_expiry", "level"]
     if not os.path.exists(path):
         print(f"[i] no state log at {path}")
         print("    Attach GexWallCVD to a chart with InpLogStates = true and let "
               "it run a few sessions.")
         return pd.DataFrame(columns=cols)
-    df = pd.read_csv(path, sep=";", encoding="latin-1")
+    frames = [_read_ragged(path, cols)]
+    # The indicator archives its log as <name>.<date>.old whenever the columns
+    # change, so history lives across several files. Read them all.
+    import glob
+    for old in sorted(glob.glob(path + ".*.old")):
+        prev = _read_ragged(old, cols)
+        if not prev.empty:
+            print(f"[i] also reading archived log {os.path.basename(old)} "
+                  f"({len(prev)} rows)")
+            frames.append(prev)
+    df = pd.concat(frames, ignore_index=True, sort=False) if len(frames) > 1 else frames[0]
     if df.empty:
         print(f"[i] state log is empty: {path}")
         return df
@@ -78,6 +129,9 @@ def read_log(path=None) -> pd.DataFrame:
                                          errors="coerce").dt.date
     if "walls_expiry" not in df.columns:
         df["walls_expiry"] = "-"      # logs written before the expiry was carried
+    if "level" not in df.columns:
+        df["level"] = "wall"          # before zones existed, every hit was a wall
+    df["level"] = df["level"].fillna("wall")
     return df
 
 
@@ -118,13 +172,37 @@ def fetch_bars_mt5(symbol, period_min, start, end):
           30: mt5.TIMEFRAME_M30, 60: mt5.TIMEFRAME_H1}.get(int(period_min))
     if tf is None:
         raise ValueError(f"unsupported period: {period_min} minutes")
-    rates = mt5.copy_rates_range(symbol, tf, pd.Timestamp(start).to_pydatetime(),
-                                 pd.Timestamp(end).to_pydatetime())
-    if rates is None or len(rates) == 0:
-        return pd.Series(dtype=float)
-    r = pd.DataFrame(rates)
-    r["time"] = pd.to_datetime(r["time"], unit="s")
-    return r.set_index("time")["close"]
+    start = pd.Timestamp(start)
+    end = pd.Timestamp(end)
+
+    def _as_series(rates):
+        if rates is None or len(rates) == 0:
+            return pd.Series(dtype=float)
+        r = pd.DataFrame(rates)
+        r["time"] = pd.to_datetime(r["time"], unit="s")
+        return r.set_index("time")["close"].sort_index()
+
+    closes = _as_series(mt5.copy_rates_range(
+        symbol, tf, start.to_pydatetime(), end.to_pydatetime()))
+
+    # copy_rates_range only returns what is already synchronised, and says
+    # nothing when that is a shorter window than requested. Fall back to
+    # counting back from the present, which pulls from the terminal's own
+    # cache and triggers the history load.
+    if closes.empty or closes.index.min() > start:
+        span_bars = int((end - start).total_seconds() // (int(period_min) * 60)) + 50
+        want = min(max(span_bars, 500), 50000)
+        from_pos = _as_series(mt5.copy_rates_from_pos(symbol, tf, 0, want))
+        if not from_pos.empty and (closes.empty or from_pos.index.min() < closes.index.min()):
+            closes = from_pos
+        if not closes.empty and closes.index.min() > start:
+            print(f"[!] {symbol} {period_min}m history starts "
+                  f"{closes.index.min()}, after the first episode at {start} -- "
+                  f"earlier episodes cannot be scored")
+
+    if closes.empty:
+        return closes
+    return closes[(closes.index >= start) & (closes.index <= end)]
 
 
 def forward_returns(eps: pd.DataFrame, bars_for, horizons) -> pd.DataFrame:
@@ -272,14 +350,32 @@ def absorb_by_bucket(eps, horizons, perm=10000) -> pd.DataFrame:
         a = a_all.loc[a_all["drift_bucket"] == "oi_led", f"signed_{h}"].dropna()
         b = a_all.loc[a_all["drift_bucket"] == "mechanical_led", f"signed_{h}"].dropna()
         diff, p = permutation_p(a.values, b.values, n=perm)
+        floor = permutation_floor(len(a), len(b), draws=perm)
         rows.append({"horizon": h, "n_oi_led": len(a), "n_mechanical_led": len(b),
                      "oi_led_mean": a.mean() if len(a) else np.nan,
                      "mechanical_led_mean": b.mean() if len(b) else np.nan,
-                     "difference": diff, "p_permutation": p})
+                     "difference": diff, "p_permutation": p,
+                     "p_floor": floor,
+                     "at_floor": bool(np.isfinite(p) and np.isfinite(floor)
+                                      and p <= floor * 1.05)})
     return pd.DataFrame(rows)
 
 
 # -------------------------------------------------------------------- stats
+def permutation_floor(n_a, n_b, draws=10000, seed=0):
+    """Smallest p this test can return for groups of these sizes.
+
+    Runs the same permutation on perfectly separated samples, so the result is
+    the most extreme arrangement available. A p at the floor means the two
+    groups merely failed to overlap, which small samples do by chance.
+    """
+    if n_a < 2 or n_b < 2:
+        return float("nan")
+    a = [1000.0 + i for i in range(int(n_a))]
+    b = [-1000.0 - i for i in range(int(n_b))]
+    return permutation_p(a, b, n=draws, seed=seed)[1]
+
+
 def permutation_p(a, b, n=10000, seed=0):
     """Two-sided p for mean(a) - mean(b) under label shuffling."""
     a = np.asarray([x for x in a if np.isfinite(x)], dtype=float)
@@ -322,10 +418,14 @@ def absorb_vs_no_defense(eps, horizons, perm=10000):
         a = eps.loc[eps["state"].isin(ABSORB), f"signed_{h}"].dropna()
         b = eps.loc[eps["state"].isin(NO_DEFENSE), f"signed_{h}"].dropna()
         diff, p = permutation_p(a.values, b.values, n=perm)
+        floor = permutation_floor(len(a), len(b), draws=perm)
         rows.append({"horizon": h, "n_absorb": len(a), "n_no_defense": len(b),
                      "absorb_mean": a.mean() if len(a) else np.nan,
                      "no_defense_mean": b.mean() if len(b) else np.nan,
-                     "difference": diff, "p_permutation": p})
+                     "difference": diff, "p_permutation": p,
+                     "p_floor": floor,
+                     "at_floor": bool(np.isfinite(p) and np.isfinite(floor)
+                                      and p <= floor * 1.05)})
     return pd.DataFrame(rows)
 
 
@@ -379,6 +479,11 @@ def main(argv=None):
     print(cmp.to_string(index=False, float_format=lambda v: f"{v:,.4f}"))
     print(f"\n{len(horizons)} horizons tested, so treat a single p below 0.05 as "
           "one of several looks, not a discovery.")
+    if "at_floor" in cmp.columns and cmp["at_floor"].any():
+        hit = cmp.loc[cmp["at_floor"], "horizon"].tolist()
+        print(f"[!] horizon(s) {hit}: p is at the floor this test can produce "
+              "for these group sizes. That means the groups did not overlap, "
+              "which small samples manage by chance. It is not evidence.")
     hist = read_drift_history(a.drift)
     eps = join_drift(eps, hist, a.oi_share_threshold)
     if not hist.empty and (eps["drift_bucket"] != "no_drift").any():

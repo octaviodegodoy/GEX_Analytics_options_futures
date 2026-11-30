@@ -116,5 +116,43 @@ check("basename", os.path.basename(dp), "gex_walls.csv")
 check("under Common/Files", os.path.join("Terminal", "Common", "Files") in dp, True)
 check("not the gap file", os.path.basename(dp) == "walls.csv", False)
 
+
+print("\n9. nearest_zone_strikes picks the closest strike, not the heaviest")
+resist = pd.DataFrame({"Strike": [180.0, 176.0, 179.0],
+                       "GEX_customer": [9.2e9, 1.2e9, 0.4e9]})
+support = pd.DataFrame({"Strike": [169.0, 173.0, 168.0],
+                        "GEX_customer": [-4.4e9, -0.3e9, -0.2e9]})
+zc, zp = we.nearest_zone_strikes(resist, support, 174.67)
+check("call side takes 176, not the 9.2bn at 180", zc, 176.0)
+check("put side takes 173, not the 4.4bn at 169", zp, 173.0)
+
+print("\n10. zones respect which side of spot they are on")
+# The call side only ever reads the resistance frame and the put side the
+# support frame; neither falls back to the other.
+# spot above every listed resistance: no call-side zone exists
+zc2, zp2 = we.nearest_zone_strikes(resist, support, 185.0)
+check("no strike above spot -> nan", bool(np.isnan(zc2)), True)
+check("put side still comes from the support frame", zp2, 173.0)
+# spot below every listed support: no put-side zone exists
+zc3, zp3 = we.nearest_zone_strikes(resist, support, 160.0)
+check("no strike below spot -> nan", bool(np.isnan(zp3)), True)
+check("call side still comes from the resistance frame", zc3, 176.0)
+
+print("\n11. empty or missing zone frames are tolerated")
+check("empty frames -> nan",
+      bool(np.isnan(we.nearest_zone_strikes(pd.DataFrame(), pd.DataFrame(), 174.0)[0])), True)
+check("None -> nan", bool(np.isnan(we.nearest_zone_strikes(None, None, 174.0)[1])), True)
+
+print("\n12. zones reach the payload, and a missing one degrades to 0")
+body = we.build_walls_payload(call_wall=180.0, put_wall=174.0, flip=169.0,
+                              zone_call=176.0, zone_put=173.0)
+kv = dict(l.split(";") for l in body.strip().splitlines())
+check("zone_call written", kv["zone_call"], "176.00")
+check("zone_put written", kv["zone_put"], "173.00")
+body2 = we.build_walls_payload(call_wall=180.0, put_wall=174.0, flip=169.0,
+                               zone_call=float("nan"))
+kv2 = dict(l.split(";") for l in body2.strip().splitlines())
+check("absent zone -> 0, never 'nan'", kv2["zone_call"], "0")
+
 print("\n" + ("ALL PASS" if not fails else "FAILURES: " + ", ".join(fails)))
 sys.exit(1 if fails else 0)

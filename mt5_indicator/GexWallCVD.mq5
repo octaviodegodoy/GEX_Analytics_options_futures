@@ -50,6 +50,10 @@ double dlt[];
 double   g_call = 0, g_put = 0, g_flip = 0, g_oic = 0, g_oip = 0;   // BOVA11 R$
 datetime g_wallsDate = 0;
 string   g_wallsExpiry = "";   // option expiry the walls describe, for the drift join
+// Nearest significant strikes either side of spot. Under OI weighting the
+// max-GEX walls sit several percent out, far beyond any sane proximity band,
+// so these are the levels price actually trades into during a session.
+double   g_zoneCall = 0, g_zonePut = 0;
 bool     g_loaded = false;
 double   g_k = 0;
 uint     g_lastMs = 0;
@@ -85,6 +89,7 @@ bool LoadWalls()
    double call = 0, put = 0, flip = 0, oic = 0, oip = 0;
    datetime dt = 0;
    string expiry = "";
+   double zcall = 0, zput = 0;
    while(!FileIsEnding(h))
    {
       string key = FileReadString(h);
@@ -99,11 +104,14 @@ bool LoadWalls()
       else if(key == "oi_put")    oip  = StringToDouble(val);
       else if(key == "date")      dt   = StringToTime(val);
       else if(key == "expiry")    expiry = val;
+      else if(key == "zone_call") zcall = StringToDouble(val);
+      else if(key == "zone_put")  zput  = StringToDouble(val);
    }
    FileClose(h);
    if(call <= 0 || put <= 0) return false;
    g_call = call; g_put = put; g_flip = flip; g_oic = oic; g_oip = oip; g_wallsDate = dt;
    g_wallsExpiry = expiry;
+   g_zoneCall = zcall; g_zonePut = zput;
    return true;
 }
 
@@ -153,6 +161,8 @@ void DrawWalls(const datetime tlast)
    PutLine(PFX + "call", c, clrDodgerBlue, STYLE_SOLID, 2);
    PutLine(PFX + "put",  p, clrOrangeRed,  STYLE_SOLID, 2);
    PutLine(PFX + "flip", g_flip * g_k, clrGray, STYLE_DASH, 1);
+   PutLine(PFX + "zc", g_zoneCall * g_k, clrTeal,   STYLE_DASHDOT, 1);
+   PutLine(PFX + "zp", g_zonePut  * g_k, clrMaroon, STYLE_DASHDOT, 1);
    PutLine(PFX + "oic",  g_oic * g_k, clrDodgerBlue, STYLE_DOT, 1);
    PutLine(PFX + "oip",  g_oip * g_k, clrOrangeRed,  STYLE_DOT, 1);
    PutText(PFX + "t_call", tlast, c, StringFormat("Call wall %.0f", c), clrDodgerBlue);
@@ -194,7 +204,8 @@ double BarDelta(const datetime t0, const datetime t1)
 struct BarEval
 {
    bool   nearPut;
-   double wall;      // the wall under test, WIN points
+   string level;     // "wall" or "zone"
+   double wall;      // the level under test, WIN points
    double dP, dC, thr, sp, atr, band;
 };
 
@@ -202,21 +213,36 @@ struct BarEval
 int EvalBar(const int i, const double &high[], const double &low[], const double &close[],
             BarEval &ev)
 {
-   ev.nearPut = false; ev.wall = 0;
+   ev.nearPut = false; ev.level = "-"; ev.wall = 0;
    ev.dP = 0; ev.dC = 0; ev.thr = 0; ev.sp = 0; ev.atr = 0; ev.band = 0;
 
    int N = InpLookback;
    if(!g_loaded || g_k <= 0 || i < N + 15) return ST_NONE;
 
-   double put = g_put * g_k, call = g_call * g_k;
    double band = InpBandPct / 100.0 * close[i];
-   bool nearPut  = (low[i] <= put  + band && high[i] >= put  - band);
-   bool nearCall = (low[i] <= call + band && high[i] >= call - band);
-   if(!nearPut && !nearCall) return ST_NONE;
-   if(nearPut && nearCall)   // both zones: pick the closer wall
+
+   // Candidate levels, in WIN points: the two max-GEX walls and the two
+   // nearest significant zones. Whichever the bar touches closest wins, so a
+   // zone only ever fires when price is genuinely at it.
+   double lv[4];   bool   lvPut[4];   string lvName[4];
+   lv[0] = g_put  * g_k; lvPut[0] = true;  lvName[0] = "wall";
+   lv[1] = g_call * g_k; lvPut[1] = false; lvName[1] = "wall";
+   lv[2] = g_zonePut  * g_k; lvPut[2] = true;  lvName[2] = "zone";
+   lv[3] = g_zoneCall * g_k; lvPut[3] = false; lvName[3] = "zone";
+
+   int    best = -1;
+   double bestDist = 0;
+   for(int z = 0; z < 4; z++)
    {
-      if(MathAbs(close[i] - put) <= MathAbs(close[i] - call)) nearCall = false; else nearPut = false;
+      if(lv[z] <= 0) continue;
+      if(low[i] > lv[z] + band || high[i] < lv[z] - band) continue;
+      double d = MathAbs(close[i] - lv[z]);
+      if(best < 0 || d < bestDist) { best = z; bestDist = d; }
    }
+   if(best < 0) return ST_NONE;
+
+   bool nearPut = lvPut[best];
+   double put = lv[best], call = lv[best];
 
    double atr = 0;
    for(int k = i - 13; k <= i; k++)
@@ -237,7 +263,8 @@ int EvalBar(const int i, const double &high[], const double &low[], const double
    bool pUp = (dP >=  sp),  pDn = (dP <= -sp);
 
    ev.nearPut = nearPut;
-   ev.wall    = nearPut ? put : call;
+   ev.level   = lvName[best];
+   ev.wall    = lv[best];
    ev.dP = dP; ev.dC = dC; ev.thr = thr; ev.sp = sp; ev.atr = atr; ev.band = band;
 
    if(nearPut)
@@ -299,10 +326,38 @@ bool     g_logWarned = false;
 string LogHeader()
 {
    return "time;symbol;period_min;state;state_name;side;wall;flip;close;high;low;"
-          "dist;dP;dC;thr;sp;atr;cvd;k;walls_date;walls_expiry";
+          "dist;dP;dC;thr;sp;atr;cvd;k;walls_date;walls_expiry;level";
 }
 
 // Newest already-logged bar for this symbol/period, so we never duplicate.
+// A build that adds a column would otherwise append wider rows under an older
+// header, and every reader chokes on the result. Archive instead, so each file
+// holds one schema and nothing recorded is lost.
+void RollLogIfHeaderChanged()
+{
+   int fl = FILE_READ | FILE_ANSI;
+   if(InpUseCommon) fl |= FILE_COMMON;
+   int h = FileOpen(InpLogFile, fl);
+   if(h == INVALID_HANDLE) return;            // nothing logged yet
+   string first = FileReadString(h);
+   FileClose(h);
+
+   if(StringLen(first) == 0) return;
+   if(first == LogHeader()) return;           // same columns, keep appending
+
+   string stamp = TimeToString(TimeCurrent(), TIME_DATE);
+   StringReplace(stamp, ".", "");
+   string archived = InpLogFile + "." + stamp + ".old";
+   int mv = InpUseCommon ? FILE_COMMON : 0;
+   if(FileMove(InpLogFile, mv, archived, mv | FILE_REWRITE))
+      PrintFormat("GexWallCVD: log columns changed; previous log archived as %s",
+                  archived);
+   else
+      PrintFormat("GexWallCVD: log columns changed but archiving failed (err %d) -- "
+                  "logging off to avoid ragged rows", GetLastError());
+}
+
+//+------------------------------------------------------------------+
 datetime LastLoggedBar()
 {
    int lf = FILE_READ | FILE_ANSI;
@@ -349,7 +404,7 @@ void LogState(const int st, const int i, const datetime t, const BarEval &ev,
    FileSeek(h, 0, SEEK_END);
 
    string line = StringFormat(
-      "%s;%s;%d;%d;%s;%s;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.4f;%s;%s",
+      "%s;%s;%d;%d;%s;%s;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.4f;%s;%s;%s",
       TimeToString(t, TIME_DATE | TIME_MINUTES | TIME_SECONDS),
       _Symbol, (int)(PeriodSeconds() / 60),
       st, StateName(st), ev.nearPut ? "PUT" : "CALL",
@@ -357,7 +412,8 @@ void LogState(const int st, const int i, const datetime t, const BarEval &ev,
       close[i] - ev.wall, ev.dP, ev.dC, ev.thr, ev.sp, ev.atr,
       cvd[i] == EMPTY_VALUE ? 0.0 : cvd[i], g_k,
       TimeToString(g_wallsDate, TIME_DATE),
-      g_wallsExpiry == "" ? "-" : g_wallsExpiry);
+      g_wallsExpiry == "" ? "-" : g_wallsExpiry,
+      ev.level);
    FileWriteString(h, line + "\r\n");
    FileClose(h);
    g_logFrom = t;
@@ -375,6 +431,7 @@ int OnInit()
    g_loaded = LoadWalls();
    if(InpLogStates)
    {
+      RollLogIfHeaderChanged();
       g_logFrom = LastLoggedBar();
       if(g_logFrom > 0)
          PrintFormat("GexWallCVD: state log resumes after %s",
@@ -442,8 +499,10 @@ int OnCalculate(const int rates_total, const int prev_calculated, const datetime
       BarEval evLast;
       int last = (time[rates_total - 2] >= g_wallsDate)
                  ? EvalBar(rates_total - 2, high, low, close, evLast) : ST_NONE;
-      Comment(StringFormat("GEX Wall CVD | put %.0f  call %.0f  flip %.0f | k=%.1f | last closed bar: %s",
-                           g_put * g_k, g_call * g_k, g_flip * g_k, g_k, StateName(last)));
+      Comment(StringFormat("GEX Wall CVD | put %.0f  call %.0f  flip %.0f | zones %.0f / %.0f"
+                           " | k=%.1f | last closed bar: %s",
+                           g_put * g_k, g_call * g_k, g_flip * g_k,
+                           g_zonePut * g_k, g_zoneCall * g_k, g_k, StateName(last)));
       static datetime lastAlert = 0;
       if(InpAlerts && (last == ST_ABSORB_LONG || last == ST_ABSORB_SHRT) && lastAlert != time[rates_total - 2])
       {
