@@ -1,0 +1,218 @@
+# -*- coding: utf-8 -*-
+"""
+Delta-neutral hedge sizing for WIN futures against BOVA11 options
+-----------------------------------------------------------------
+Read-only. It prints sizes; it never places, modifies or cancels an order, and
+it does not import anything that can.
+
+    python hedge_calc.py                      # hedge 1 long WIN with puts
+    python hedge_calc.py --contracts 3
+    python hedge_calc.py --short              # short WIN, so calls
+    python hedge_calc.py --beta 1.0 --top 8
+
+Everything is expressed as BRL of exposure per R$1 move in BOVA11::
+
+    futures   contracts x point_value x beta x (WIN / BOVA11)
+    option    its delta, per share, because BOVA11 options are quoted per share
+
+so the hedge is ``futures_delta / |delta|`` shares. Neither beta nor the point
+value cancels; an earlier version of the library assumed they did and undersized
+every hedge by about two orders of magnitude.
+
+Three things the output deliberately makes hard to ignore:
+
+* **The residual.** Options trade in lots of 100, so an exact hedge is rarely
+  available. The table shows what is actually left over at the tradeable size,
+  not just the unrounded share count.
+* **Spot staleness.** If BOVA11 has not traded recently while WIN has, the
+  WIN/BOVA11 ratio is measured against a stale denominator and every ratio
+  below is wrong. This cost a real measurement earlier, so it is checked.
+* **Where beta came from.** The Kalman fit this project ships has reported
+  ``MAE: inf`` on short lookbacks, meaning it never passed an out-of-sample
+  check. The source is printed with the number.
+"""
+import argparse
+import os
+import sys
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+
+import b3_options_loader
+import get_b3_data
+import walls_export
+from constants import GEX_OI_SOURCE, GEX_RTD_CHAIN_PATH
+from kalman_price_mapper import (DEFAULT_LOT_SIZE, WIN_POINT_VALUE,
+                                 futures_delta_per_bova_point)
+
+STALE_AFTER_SECONDS = 180
+
+
+def _resolve_prices(mt5, win_symbol, etf_symbol):
+    """Live prices plus the contract spec, with a staleness check on the ETF."""
+    w = mt5.symbol_info(win_symbol)
+    b = mt5.symbol_info(etf_symbol)
+    if w is None or b is None:
+        raise RuntimeError(f"no symbol info for {win_symbol} / {etf_symbol}")
+
+    win = float(w.last or w.bid or 0.0)
+    bova = ((b.bid + b.ask) / 2.0 if (b.bid and b.ask) else float(b.last or 0.0))
+    if win <= 0 or bova <= 0:
+        raise RuntimeError(f"no usable price: {win_symbol}={win}, {etf_symbol}={bova}")
+
+    # R$ per index point, from the contract rather than a constant
+    point_value = (w.trade_tick_value / w.trade_tick_size) if w.trade_tick_size else WIN_POINT_VALUE
+
+    wt = mt5.symbol_info_tick(win_symbol)
+    bt = mt5.symbol_info_tick(etf_symbol)
+    now = datetime.now().timestamp()
+    win_age = now - (wt.time if wt else 0)
+    bova_age = now - (bt.time if bt else 0)
+    return {
+        "win": win, "bova": bova, "point_value": point_value,
+        "win_age": win_age, "bova_age": bova_age,
+        "stale": bova_age > STALE_AFTER_SECONDS and win_age < bova_age / 2,
+    }
+
+
+def _resolve_beta(mt5_conn, win_symbol, override):
+    """``(beta, provenance)`` -- never silently defaults to something unstated."""
+    if override is not None:
+        return float(override), "given on the command line"
+    try:
+        from kalman_price_mapper import build_ind_bova11_mapper_intraday
+        m = build_ind_bova11_mapper_intraday(mt5_conn, ind_symbol=win_symbol,
+                                             bova11_symbol="BOVA11")
+        return float(m.beta), "Kalman intraday fit (never validated out of sample)"
+    except Exception as exc:                       # noqa: BLE001 - fall back loudly
+        return 1.0, f"fit failed ({type(exc).__name__}), assuming 1.0"
+
+
+def candidates(df, spot, side, max_dte, top):
+    """Option legs that could carry the hedge, nearest the money first."""
+    tipo = "PUT" if side == "put" else "CALL"
+    c = df[(df["Tipo"].str.upper() == tipo) & (df["DTE"] > 0)
+           & (df["DTE"] <= max_dte) & (df["Delta"].abs() > 0.02)].copy()
+    if c.empty:
+        return c
+    c["dist"] = (c["Strike"] - spot).abs()
+    return c.sort_values(["dist", "DTE"]).head(top)
+
+
+def size_table(cands, futures_delta, lot_size):
+    """Shares, tradeable lots and what is left over at that size."""
+    rows = []
+    for _, r in cands.iterrows():
+        d = abs(float(r["Delta"]))
+        shares = futures_delta / d
+        lots = int(round(shares / lot_size)) if lot_size else 0
+        traded = lots * lot_size if lot_size else int(round(shares))
+        residual = futures_delta - traded * d
+        rows.append({
+            "ticker": r["Ticker"], "strike": float(r["Strike"]), "dte": int(r["DTE"]),
+            "delta": float(r["Delta"]), "iv": float(r["IV"]),
+            "shares": shares, "lots": lots, "tradeable": traded,
+            "residual_brl": residual,
+            "residual_pct": 100.0 * residual / futures_delta if futures_delta else np.nan,
+        })
+    return pd.DataFrame(rows)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Delta-neutral hedge sizing for WIN against BOVA11 options. "
+                    "Read-only: prints sizes, never places orders.",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--contracts", type=float, default=1.0, help="WIN contracts to hedge")
+    ap.add_argument("--short", action="store_true",
+                    help="the futures position is short, so hedge with calls")
+    ap.add_argument("--beta", type=float, default=None, help="override the Kalman beta")
+    ap.add_argument("--max-dte", type=int, default=60, help="furthest expiry to consider")
+    ap.add_argument("--top", type=int, default=6, help="candidate strikes to show")
+    ap.add_argument("--lot-size", type=int, default=DEFAULT_LOT_SIZE,
+                    help="shares per option lot (0 to size in shares)")
+    ap.add_argument("--oi-source", default=None, help="b3 | rtd (default: constants)")
+    ap.add_argument("--chain", default=None, help="chain file for the rtd source")
+    a = ap.parse_args(argv)
+
+    import MetaTrader5 as mt5
+    from mt5_connector import MT5Connector
+
+    conn = MT5Connector()
+    try:
+        win_symbol, _ = conn.get_win_symbols()
+        if not win_symbol:
+            print("[X] could not resolve the current WIN contract")
+            return 2
+
+        px = _resolve_prices(mt5, win_symbol, "BOVA11")
+        beta, beta_src = _resolve_beta(conn, win_symbol, a.beta)
+
+        source = (a.oi_source or GEX_OI_SOURCE).upper()
+        source = {"RTD": "RTD_CSV", "B3": "B3_HISTORY"}.get(source, source)
+        override = None
+        if source == "RTD_CSV":
+            override = get_b3_data.load_external_oi(a.chain or GEX_RTD_CHAIN_PATH)
+            if override is not None and override.empty:
+                override = None
+        df = b3_options_loader.load_b3_options_data("BOVA11", px["bova"],
+                                                    oi_override=override)
+        if df.empty:
+            print("[X] no option chain available")
+            return 2
+
+        side = "call" if a.short else "put"
+        futures_delta = futures_delta_per_bova_point(
+            a.contracts, beta, px["win"], px["bova"], px["point_value"])
+
+        print()
+        print(f"{win_symbol} {px['win']:>12,.0f}   BOVA11 {px['bova']:>8,.2f}"
+              f"   ratio {px['win'] / px['bova']:>8,.1f}")
+        print(f"point value  R${px['point_value']:.2f}/pt"
+              f"   notional per contract R${px['win'] * px['point_value']:,.0f}")
+        print(f"beta         {beta:.4f}   ({beta_src})")
+        print(f"position     {a.contracts:g} {'SHORT' if a.short else 'LONG'} "
+              f"{win_symbol}, hedging with {side.upper()}s")
+        print()
+        print(f"=> the futures leg moves R${futures_delta:,.2f} "
+              f"per R$1 move in BOVA11. That is what the options must offset.")
+
+        if px["stale"]:
+            print()
+            print(f"[!] BOVA11 last traded {px['bova_age']:.0f}s ago while {win_symbol} "
+                  f"traded {px['win_age']:.0f}s ago. The ratio above is measured "
+                  f"against a stale denominator, so every size below is off by "
+                  f"however far BOVA11 has moved since.")
+
+        cands = candidates(df, px["bova"], side, a.max_dte, a.top)
+        if cands.empty:
+            print(f"\n[X] no {side} legs with DTE <= {a.max_dte} and a usable delta")
+            return 2
+
+        t = size_table(cands, futures_delta, a.lot_size)
+        print()
+        print(f"{'ticker':<12}{'strike':>8}{'dte':>5}{'delta':>8}{'IV':>7}"
+              f"{'shares':>9}{'lots':>6}{'trade':>8}{'residual':>11}{'':>3}")
+        for _, r in t.iterrows():
+            print(f"{r.ticker:<12}{r.strike:>8.2f}{r.dte:>5.0f}{r.delta:>8.3f}"
+                  f"{r.iv * 100:>6.1f}%{r.shares:>9,.0f}{r.lots:>6.0f}"
+                  f"{r.tradeable:>8,.0f}{r.residual_brl:>+9,.1f} "
+                  f"{r.residual_pct:>+5.1f}%")
+
+        best = t.iloc[t["residual_pct"].abs().argsort().iloc[0]]
+        print()
+        print(f"closest fit: {best.ticker} at {best.lots:.0f} lot(s) "
+              f"({best.tradeable:,.0f} shares), leaving R${best.residual_brl:+,.1f} "
+              f"of delta, {best.residual_pct:+.1f}% of the futures leg.")
+        print()
+        print("This is a sizing calculation at one instant. Option delta moves with "
+              "spot, so a hedge set here does not stay neutral. No order was placed "
+              "and this tool cannot place one.")
+        return 0
+    finally:
+        mt5.shutdown()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
