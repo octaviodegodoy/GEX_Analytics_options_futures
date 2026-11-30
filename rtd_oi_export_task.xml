@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="UTF-16"?>
 <!--
-  Task Scheduler template: run the RTD OI exporter hourly during B3 trading
-  hours (10:00-17:00 BRT, Mon-Fri). Change Interval below for another cadence.
+  Task Scheduler template: pull Profit Pro open interest once each trading
+  morning (10:00 BRT, Mon-Fri), retrying briefly if the first attempt fails.
+  OI is a daily settlement figure and does not move intraday, so there is
+  nothing to gain from pulling it again later in the session.
 
   Import with:
     powershell -ExecutionPolicy Bypass -File register_rtd_task.ps1
@@ -31,10 +33,12 @@
       <StartBoundary>2026-04-25T10:00:00</StartBoundary>
       <EndBoundary>2099-12-31T17:30:00</EndBoundary>
       <Repetition>
-        <!-- Hourly: 10:00 through 17:00, eight runs. PT5M for five-minutely.
-             Duration caps the repetition, so the last fire is 17:00. -->
-        <Interval>PT1H</Interval>
-        <Duration>PT7H30M</Duration>
+        <!-- One pull each morning. Open interest settles once a day, so the
+             repeats only exist to survive a failed attempt: 10:00, then up
+             to three retries within the quarter hour. Widen Duration for a
+             longer window; PT1H / PT7H30M restores hourly pulls. -->
+        <Interval>PT5M</Interval>
+        <Duration>PT15M</Duration>
         <StopAtDurationEnd>true</StopAtDurationEnd>
       </Repetition>
       <ScheduleByWeek>

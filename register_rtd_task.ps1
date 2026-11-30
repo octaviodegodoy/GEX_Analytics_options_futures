@@ -19,7 +19,11 @@
         need for this logon type.
 
 .PARAMETER Interval
-    ISO 8601 repetition interval. PT1H hourly (default), PT5M five-minutely.
+    ISO 8601 repetition interval, e.g. PT5M. Open interest settles once a day,
+    so the repeats are retries rather than refreshes.
+
+.PARAMETER Duration
+    ISO 8601 window the repetition runs for, e.g. PT15M.
 
 .PARAMETER TaskName
     Task path. Defaults to GEX\RTD_OI_Export.
@@ -30,6 +34,7 @@
 [CmdletBinding()]
 param(
     [string] $Interval = $null,
+    [string] $Duration = $null,
     [string] $TaskName = 'GEX\RTD_OI_Export',
     [string] $User = "$env:USERDOMAIN\$env:USERNAME"
 )
@@ -49,12 +54,14 @@ if ($xml -notmatch 'REPLACE_USER') {
 }
 $xml = $xml.Replace('REPLACE_USER', $User)
 
-if ($Interval) {
-    if ($Interval -notmatch '^PT\d+[HM]$') {
-        Write-Error "Interval must look like PT1H or PT5M, got '$Interval'"
+foreach ($pair in @(@('Interval', $Interval), @('Duration', $Duration))) {
+    $tag, $val = $pair
+    if (-not $val) { continue }
+    if ($val -notmatch '^PT\d+[HM]$') {
+        Write-Error "$tag must look like PT1H or PT15M, got '$val'"
         exit 2
     }
-    $xml = $xml -replace '<Interval>PT[^<]+</Interval>', "<Interval>$Interval</Interval>"
+    $xml = $xml -replace "<$tag>PT[^<]+</$tag>", "<$tag>$val</$tag>"
 }
 
 # schtasks requires UTF-16; a BOM is expected there, unlike the UTF-8 case.
