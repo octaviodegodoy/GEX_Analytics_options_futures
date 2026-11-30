@@ -107,7 +107,9 @@ def _resolve_oi_override(oi_source: str, chain_path: str):
     if str(oi_source).upper() != "RTD_CSV":
         return None, "B3_HISTORY"
     logger.info(f"OI source requested: RTD_CSV -- {chain_path}")
-    override = rtd_chain_loader.rtd_chain_as_external_oi(chain_path)
+    # load_external_oi sniffs the layout, so this accepts either the two-sided
+    # Profit Pro export or the long CSV the Excel RTD loop writes.
+    override = get_b3_data.load_external_oi(chain_path)
     if override.empty:
         logger.warning("RTD chain unusable -- falling back to COTAHIST traded quantity")
         return None, "B3_HISTORY"

@@ -4,3 +4,9 @@ logs/
 snapshots/
 drift_history.csv
 cvd_state_episodes.csv
+
+# MQL build output - rebuilt by MetaEditor, not decompilable back to source
+*.ex5
+
+# Generated RTD workbook - rebuilt per expiry by generate_rtd_excel_from_b3.py
+RTD_OI_*_from_B3.xlsx

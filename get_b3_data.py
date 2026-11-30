@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from io import StringIO, BytesIO
 import zipfile
 import os
+import re
 
 # Directory to cache downloaded COTAHIST files (avoids re-downloading)
 CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".b3_cache")
@@ -672,17 +673,23 @@ def load_external_oi(filepath: str) -> pd.DataFrame:
         df = pd.read_csv(filepath, encoding='latin-1')
         print(f"   [OK] Loaded external OI: {len(df)} records from {filepath}")
 
-        # Standardize column names (case-insensitive)
+        # Standardize column names. Compared with punctuation and spacing
+        # stripped, so 'Cont. Abertos', 'contratos abertos' and
+        # 'contratos_abertos' all land on the same field.
+        def _compact(name):
+            return re.sub(r'[^a-z0-9]', '', str(name).lower())
+
         col_map = {}
         for c in df.columns:
-            cl = c.lower().strip()
-            if cl in ('ticker', 'symbol', 'codigo', 'codneg'):
+            cl = _compact(c)
+            if cl in ('ticker', 'symbol', 'codigo', 'codneg', 'asset', 'ativo', 'papel'):
                 col_map[c] = 'ticker'
-            elif cl in ('oi', 'openinterest', 'open_interest', 'contratos_abertos', 'posicao'):
+            elif cl in ('oi', 'openinterest', 'contratosabertos', 'contabertos',
+                        'cabertos', 'posicao', 'posicaoaberta', 'cab'):
                 col_map[c] = 'oi'
-            elif cl in ('strike', 'exercicio', 'preco_exercicio'):
+            elif cl in ('strike', 'exercicio', 'precoexercicio', 'pex'):
                 col_map[c] = 'strike'
-            elif cl in ('type', 'tipo', 'call_put'):
+            elif cl in ('type', 'tipo', 'callput'):
                 col_map[c] = 'type'
             elif cl in ('expiration', 'vencimento', 'expiry'):
                 col_map[c] = 'expiration'
