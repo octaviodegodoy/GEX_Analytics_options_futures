@@ -116,6 +116,16 @@ def read_log(path=None) -> pd.DataFrame:
                   f"({len(prev)} rows)")
             frames.append(prev)
     df = pd.concat(frames, ignore_index=True, sort=False) if len(frames) > 1 else frames[0]
+    # After a schema roll the indicator restarts from an empty file and re-logs
+    # bars it had already written, so the live log and its archive overlap. The
+    # same bar counted twice would inflate n in exactly the statistic that is
+    # already too small to survive it.
+    if not df.empty:
+        key = [c for c in ("time", "symbol", "period_min", "state") if c in df.columns]
+        before = len(df)
+        df = df.drop_duplicates(subset=key, keep="last").reset_index(drop=True)
+        if len(df) < before:
+            print(f"[i] dropped {before - len(df)} bar(s) logged in more than one file")
     if df.empty:
         print(f"[i] state log is empty: {path}")
         return df

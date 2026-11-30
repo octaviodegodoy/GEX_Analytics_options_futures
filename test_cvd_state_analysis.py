@@ -276,5 +276,27 @@ d_obs, p_obs = cs.permutation_p([1000.0, 1001.0],
                                 n=5000, seed=3)
 check("observed p equals the floor", abs(p_obs - f_small) < 1e-9, True)
 
+print("\n21. a bar present in both the live log and its archive counts once")
+# After a schema roll the indicator starts an empty file and re-logs bars it
+# had already written, so the two files overlap.
+rolldir = tempfile.mkdtemp()
+live = os.path.join(rolldir, "gex_cvd_states.csv")
+arch = live + ".20261130.old"
+shared = row("2026.11.30 10:15:00", 2, "NO DEFENSE - dont catch") + ";2026-12-04"
+only_old = row("2026.11.30 12:30:00", 6, "NO DEFENSE - breakout") + ";2026-12-04"
+with open(arch, "w", encoding="latin-1") as fh:
+    fh.write(HEADER_X + "\n")
+    fh.write(shared + "\n")
+    fh.write(only_old + "\n")
+with open(live, "w", encoding="latin-1") as fh:
+    fh.write(HEADER_X + "\n")
+    fh.write(shared + "\n")          # the duplicate
+d = cs.read_log(live)
+check("three rows on disk, two kept", len(d), 2)
+check("the shared bar appears once",
+      int((d["time"] == pd.Timestamp("2026-11-30 10:15:00")).sum()), 1)
+check("the archive-only bar survives",
+      int((d["time"] == pd.Timestamp("2026-11-30 12:30:00")).sum()), 1)
+
 print("\n" + ("ALL PASS" if not fails else "FAILURES: " + ", ".join(fails)))
 sys.exit(1 if fails else 0)
