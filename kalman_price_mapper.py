@@ -490,28 +490,60 @@ def build_ind_bova11_mapper_intraday(
 # WIN <-> BOVA11 Options Hedge Sizing
 # ============================================================
 WIN_POINT_VALUE = 0.20  # BRL per index point for WIN mini contracts
+DEFAULT_LOT_SIZE = 100  # BOVA11 options trade in round lots of 100
+
+
+def futures_delta_per_bova_point(win_contracts: float,
+                                 beta: float,
+                                 ind_price: float,
+                                 bova11_price: float,
+                                 point_value: float = WIN_POINT_VALUE) -> float:
+    """BRL change in a WIN position per R$1 change in BOVA11.
+
+    This is the quantity any BOVA11 hedge has to offset::
+
+        dV_win/dS_bova = contracts x point_value x beta x (ind / bova)
+
+    ``point_value x ind/bova`` converts "BRL per index point" into "BRL per R$1
+    of BOVA11", and *beta* is the log-regression slope of WIN on BOVA11, so a
+    1% move in the ETF is beta% in the future.
+
+    Both factors live on the futures side only. The option leg contributes its
+    delta and nothing else, which is why neither cancels out of the ratio -- an
+    earlier version of this module claimed beta did, and undersized every hedge
+    by roughly two orders of magnitude.
+    """
+    if bova11_price <= 0:
+        raise ValueError("bova11_price must be positive")
+    return win_contracts * point_value * beta * (ind_price / bova11_price)
+
 
 
 def calculate_hedge_options(mapper: KalmanPriceMapper,
                             win_contracts: int = 1,
                             option_delta: float = 0.50,
                             bova11_price: float = None,
-                            ind_price: float = None) -> dict:
+                            ind_price: float = None,
+                            beta: float = None,
+                            lot_size: int = DEFAULT_LOT_SIZE) -> dict:
     """
     Calculate the number of BOVA11 options needed to hedge WIN mini futures.
 
-    The notional of 1 WIN contract is:
-        WIN_notional = WIN_POINT_VALUE × IND_price
+    Sizing is done in BRL of sensitivity to a R$1 move in BOVA11.
 
-    Each BOVA11 option covers 1 share, and its directional exposure is:
-        option_exposure = BOVA11_price × delta
+    The futures leg::
 
-    To translate between the two markets we use the Kalman β so that
-    a 1-point move in BOVA11 ≈ β points in IND:
-        hedge_exposure_per_option = option_exposure × β × WIN_POINT_VALUE
+        futures_delta = contracts × WIN_POINT_VALUE × β × (IND / BOVA11)
 
-    Number of options:
-        N = (win_contracts × WIN_notional) / hedge_exposure_per_option
+    The option leg, per share, is simply its delta -- BOVA11 options are
+    quoted per share, so a share with delta 0.48 gains R$0.48 per R$1::
+
+        N_shares = futures_delta / |delta|
+
+    Neither β nor the point value cancels: they describe how much index the
+    future carries per unit of ETF, which is exactly what the hedge sizes
+    against. Options trade in lots of *lot_size*, so an exact hedge is rarely
+    available and the residual is returned.
 
     Parameters
     ----------
@@ -522,6 +554,9 @@ def calculate_hedge_options(mapper: KalmanPriceMapper,
     option_delta : float
         Delta of the BOVA11 option chosen for the hedge (e.g. 0.50 for ATM,
         -0.30 for OTM put — pass the absolute value).
+    beta : float, optional
+        Log-regression slope of WIN on BOVA11. Defaults to the mapper's, or
+        1.0 when neither is given.
     bova11_price : float, optional
         Current BOVA11 price. If None, derived from ind_price via the mapper.
     ind_price : float, optional
@@ -530,9 +565,12 @@ def calculate_hedge_options(mapper: KalmanPriceMapper,
     Returns
     -------
     dict with keys:
-        n_options       — number of BOVA11 options (rounded up)
+        n_shares        — exact shares needed (unrounded)
+        n_lots          — n_shares / lot_size, rounded to nearest
+        n_options       — shares implied by n_lots (what you can actually trade)
+        residual_delta  — BRL delta left after trading n_options (0 = perfect)
+        futures_delta   — BRL move of the WIN leg per R$1 of BOVA11
         win_notional    — notional of the WIN position in BRL
-        option_exposure — directional BRL exposure per option
         beta            — Kalman β used
         ind_price       — $IND price used
         bova11_price    — BOVA11 price used
@@ -546,16 +584,28 @@ def calculate_hedge_options(mapper: KalmanPriceMapper,
         bova11_price = mapper.ind_to_bova11(ind_price)
 
     abs_delta = abs(option_delta)
-    beta = mapper.beta
+    # Explicit beta lets this be used without a fitted mapper, e.g. when the
+    # prices come straight from MT5.
+    if beta is None:
+        beta = mapper.beta if mapper is not None else 1.0
+
+    if abs_delta <= 0:
+        raise ValueError("option_delta must be non-zero")
 
     win_notional = win_contracts * WIN_POINT_VALUE * ind_price
-    option_exposure = abs_delta * bova11_price * beta * WIN_POINT_VALUE
-    n_options = int(np.ceil(win_notional / option_exposure))
+    futures_delta = futures_delta_per_bova_point(
+        win_contracts, beta, ind_price, bova11_price)
+    n_shares = futures_delta / abs_delta
+    n_lots = int(round(n_shares / lot_size)) if lot_size else 0
+    n_options = n_lots * lot_size if lot_size else int(round(n_shares))
 
     return {
+        'n_shares': n_shares,
+        'n_lots': n_lots,
         'n_options': n_options,
+        'residual_delta': futures_delta - n_options * abs_delta,
+        'futures_delta': futures_delta,
         'win_notional': win_notional,
-        'option_exposure': option_exposure,
         'beta': beta,
         'ind_price': ind_price,
         'bova11_price': bova11_price,
@@ -567,20 +617,24 @@ def calculate_delta_neutral_hedge(mapper: KalmanPriceMapper,
                                   spot: float,
                                   win_contracts: int = 1,
                                   side: str = 'put',
-                                  max_dte: int = 60) -> dict:
+                                  max_dte: int = 60,
+                                  ind_price: float = None,
+                                  beta: float = None,
+                                  lot_size: int = DEFAULT_LOT_SIZE) -> dict:
     """
     Estimate the number of BOVA11 options required to make a WIN futures
     position delta-neutral, picking the best candidate from the live chain.
 
-    A long WIN contract has a delta of +1 in index-point terms.  In BRL:
-        futures_delta_brl = win_contracts × WIN_POINT_VALUE × β
+    Everything is expressed as BRL per R$1 move in BOVA11.
 
-    Each BOVA11 option has BS delta Δ_opt, so its BRL delta is:
-        option_delta_brl  = Δ_opt × β × WIN_POINT_VALUE
+        futures_delta_brl = win_contracts × WIN_POINT_VALUE × β × (IND/BOVA11)
+        option_delta_brl  = Δ_opt                     (per share, quoted per share)
+        N_shares          = -futures_delta_brl / Δ_opt
 
-    To neutralise:
-        N = -futures_delta_brl / option_delta_brl
-          = -win_contracts / Δ_opt          (β cancels out)
+    β and the point value do NOT cancel -- they are what converts a futures
+    contract into ETF-equivalent exposure. At WIN 178,670 and BOVA11 173.81
+    one contract moves about R$202 per R$1 of BOVA11, so an ATM option near
+    delta 0.48 needs roughly 420 shares, not 2.
 
     For a long WIN hedged with puts (Δ < 0)  → N > 0  (buy puts)
     For a short WIN hedged with calls (Δ > 0) → N > 0  (buy calls)
@@ -607,7 +661,10 @@ def calculate_delta_neutral_hedge(mapper: KalmanPriceMapper,
     Returns
     -------
     dict with keys:
-        n_options         — number of options to trade (rounded up)
+        n_shares          — exact shares needed (unrounded)
+        n_lots            — rounded to whole lots of lot_size
+        n_options         — shares implied by n_lots (tradeable size)
+        futures_delta     — BRL move of the WIN leg per R$1 of BOVA11
         ticker            — ticker of the selected option
         strike            — strike of the selected option
         option_delta      — BS delta of the selected option
@@ -634,14 +691,25 @@ def calculate_delta_neutral_hedge(mapper: KalmanPriceMapper,
 
     opt_delta = best['Delta']  # negative for puts, positive for calls
 
-    # N = -futures_delta / option_delta
-    # For long WIN (delta=+1 per contract) hedged with puts (delta<0) → N>0
-    n_options = int(np.ceil(abs(win_contracts / opt_delta)))
+    if ind_price is None:
+        if mapper is None:
+            raise ValueError("pass ind_price, or a fitted mapper to derive it")
+        ind_price = mapper.bova11_to_ind(spot)
+    if beta is None:
+        beta = mapper.beta if mapper is not None else 1.0
 
-    # Residual delta after hedge
-    net_delta = win_contracts + n_options * opt_delta
+    futures_delta = futures_delta_per_bova_point(win_contracts, beta, ind_price, spot)
+    n_shares = abs(futures_delta / opt_delta)
+    n_lots = int(round(n_shares / lot_size)) if lot_size else 0
+    n_options = n_lots * lot_size if lot_size else int(round(n_shares))
+
+    # Residual BRL delta per R$1 of BOVA11 after the hedge is on.
+    net_delta = futures_delta + n_options * opt_delta
 
     return {
+        'n_shares': n_shares,
+        'n_lots': n_lots,
+        'futures_delta': futures_delta,
         'n_options': n_options,
         'ticker': best['Ticker'],
         'strike': best['Strike'],
@@ -649,8 +717,9 @@ def calculate_delta_neutral_hedge(mapper: KalmanPriceMapper,
         'iv': best['IV'],
         'dte': int(best['DTE']),
         'net_delta': net_delta,
-        'ind_spot': mapper.bova11_to_ind(spot),
-        'ind_strike': mapper.bova11_to_ind(best['Strike']),
+        'ind_spot': ind_price,
+        'ind_strike': (mapper.bova11_to_ind(best['Strike'])
+                       if mapper is not None else float('nan')),
     }
 
 
