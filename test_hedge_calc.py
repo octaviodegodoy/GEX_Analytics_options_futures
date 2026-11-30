@@ -135,9 +135,14 @@ print("\n7. beta provenance is always stated")
 b, src = hc._resolve_beta(None, "WINZ26", 1.25)
 check("override used", b, 1.25, tol=0)
 check("and attributed", "command line" in src, True)
-b2, src2 = hc._resolve_beta(None, "WINZ26", None)   # no connection -> must fall back
-check("fallback is 1.0", b2, 1.0, tol=0)
-check("fallback says why", "fit failed" in src2, True)
+b2, src2 = hc._resolve_beta(None, "WINZ26", None)
+check("default is 1.0", b2, 1.0, tol=0)
+check("and cites the validation", "validated" in src2, True)
+# the Kalman mapper fits the LEVEL beta, a different estimand; hedge sizing
+# must not reach for it even when a connection is available
+src = open("hedge_calc.py", encoding="utf-8").read()
+check("no Kalman mapper call in the beta path",
+      "build_ind_bova11_mapper" in src, False)
 
 print("\n8. a short position hedges with calls")
 cc = hc.candidates(chain, 175.0, "call", 60, 5)
