@@ -29,8 +29,14 @@ from gex_utils import compute_weekly_walls, find_gamma_flip
 from gex_zones import select_significant_zones as _select_significant_zones
 from mt5_connector import MT5Connector
 
+# Anchor every output to the script's own folder. MetaTrader runs Python with
+# its working directory set to the terminal's install folder under Program
+# Files, which is read-only, so a relative path dies there with EACCES while
+# behaving perfectly from a shell.
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
 # --- LOGGING SETUP ---
-log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
+log_dir = os.path.join(SCRIPT_DIR, 'logs')
 os.makedirs(log_dir, exist_ok=True)
 log_file = os.path.join(log_dir, f"gex_report_{datetime.now().strftime('%Y%m%d')}.log")
 logging.basicConfig(
@@ -292,7 +298,8 @@ def _print_report(report: dict) -> None:
             plt.ylabel('Customer GEX')
             plt.legend()
             plt.tight_layout()
-            plot_path = f"bova11_gex_by_strike_{report['oi_mode'].lower()}.png"
+            plot_path = os.path.join(
+                SCRIPT_DIR, f"bova11_gex_by_strike_{report['oi_mode'].lower()}.png")
             plt.savefig(plot_path)
             plt.close()
             logger.info(f"GEX by strike plot saved as {plot_path}")

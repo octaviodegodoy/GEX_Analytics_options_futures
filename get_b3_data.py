@@ -750,6 +750,8 @@ if __name__ == "__main__":
 
     if not chain.empty:
         # Save to CSV for inspection
-        chain.to_csv(f"{UNDERLYING}_options_chain.csv", index=False)
-        print(f"\nSaved to: {UNDERLYING}_options_chain.csv")
+        out_csv = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               f"{UNDERLYING}_options_chain.csv")
+        chain.to_csv(out_csv, index=False)
+        print(f"\nSaved to: {out_csv}")
         print(f"\n   Next step: Pass this to calculate_gex_by_strike(chain, spot_price)")
