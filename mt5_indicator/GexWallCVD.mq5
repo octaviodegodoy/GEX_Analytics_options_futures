@@ -345,11 +345,22 @@ void RollLogIfHeaderChanged()
    if(StringLen(first) == 0) return;
    if(first == LogHeader()) return;           // same columns, keep appending
 
-   string stamp = TimeToString(TimeCurrent(), TIME_DATE);
+   // Date AND time, because a second schema change on the same day would
+   // otherwise land on the same name, and FILE_REWRITE would discard the
+   // earlier archive. Seconds are enough to separate two reloads.
+   string stamp = TimeToString(TimeCurrent(), TIME_DATE | TIME_SECONDS);
    StringReplace(stamp, ".", "");
-   string archived = InpLogFile + "." + stamp + ".old";
+   StringReplace(stamp, ":", "");
+   StringReplace(stamp, " ", "-");
    int mv = InpUseCommon ? FILE_COMMON : 0;
-   if(FileMove(InpLogFile, mv, archived, mv | FILE_REWRITE))
+
+   // Still refuse to clobber: if that exact name somehow exists, walk a suffix
+   // rather than overwrite something that was never read.
+   string archived = InpLogFile + "." + stamp + ".old";
+   for(int n = 1; n < 100 && FileIsExist(archived, mv); n++)
+      archived = StringFormat("%s.%s-%d.old", InpLogFile, stamp, n);
+
+   if(FileMove(InpLogFile, mv, archived, mv))
       PrintFormat("GexWallCVD: log columns changed; previous log archived as %s",
                   archived);
    else
