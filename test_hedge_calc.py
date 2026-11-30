@@ -144,12 +144,46 @@ src = open("hedge_calc.py", encoding="utf-8").read()
 check("no Kalman mapper call in the beta path",
       "build_ind_bova11_mapper" in src, False)
 
-print("\n8. a short position hedges with calls")
+print("\n10. the delta band keeps deep ITM legs out")
+banded = pd.DataFrame({
+    "Ticker": ["P_ATM", "P_ITM", "P_DEEP", "P_WING", "P_DUST"],
+    "Tipo": ["PUT"] * 5,
+    "Strike": [175.0, 180.0, 190.0, 170.0, 160.0],
+    "Delta": [-0.47, -0.75, -1.00, -0.20, -0.01],
+    "IV": [0.34, 0.30, 0.28, 0.38, 0.45],
+    "DTE": [4, 4, 4, 4, 4],
+})
+c = hc.candidates(banded, 175.0, "put", 60, 99)
+check("at-the-money kept", "P_ATM" in set(c.Ticker), True)
+check("delta exactly 0.75 kept (bound inclusive)", "P_ITM" in set(c.Ticker), True)
+check("delta 1.00 excluded", "P_DEEP" in set(c.Ticker), False)
+check("wing kept", "P_WING" in set(c.Ticker), True)
+check("delta 0.01 excluded by the floor", "P_DUST" in set(c.Ticker), False)
+
+print("\n11. the band is configurable in both directions")
+tight = hc.candidates(banded, 175.0, "put", 60, 99, delta_max=0.50)
+check("max 0.50 drops the 0.75 leg", "P_ITM" in set(tight.Ticker), False)
+check("and keeps the ATM leg", "P_ATM" in set(tight.Ticker), True)
+wide = hc.candidates(banded, 175.0, "put", 60, 99, delta_max=1.0)
+check("max 1.0 admits the delta-1 leg", "P_DEEP" in set(wide.Ticker), True)
+floor = hc.candidates(banded, 175.0, "put", 60, 99, delta_min=0.30)
+check("min 0.30 drops the wing", "P_WING" in set(floor.Ticker), False)
+
+print("\n12. a band that excludes everything returns empty, not nonsense")
+none = hc.candidates(banded, 175.0, "put", 60, 99, delta_min=0.90, delta_max=0.95)
+check("empty frame", len(none), 0)
+check("and it is still a DataFrame", isinstance(none, pd.DataFrame), True)
+
+print("\n13. the default band is -0.75..0.75")
+check("DELTA_MAX", hc.DELTA_MAX, 0.75)
+check("DELTA_MIN", hc.DELTA_MIN, 0.02)
+
+print("\n14. a short position hedges with calls")
 cc = hc.candidates(chain, 175.0, "call", 60, 5)
 check("only calls", set(cc.Tipo), {"CALL"})
 check("the call is found", cc.Ticker.iloc[0], "C175")
 
-print("\n9. the command cannot place an order")
+print("\n15. the command cannot place an order")
 src = open("hedge_calc.py", encoding="utf-8").read()
 check("no order_send anywhere", "order_send" in src, False)
 check("no gex_monitor import", "gex_monitor" in src, False)

@@ -8,7 +8,7 @@ it does not import anything that can.
     python hedge_calc.py                      # hedge 1 long WIN with puts
     python hedge_calc.py --contracts 3
     python hedge_calc.py --short              # short WIN, so calls
-    python hedge_calc.py --beta 1.0 --top 8
+    python hedge_calc.py --max-delta 0.60      # stay nearer the money
 
 Everything is expressed as BRL of exposure per R$1 move in BOVA11::
 
@@ -99,11 +99,29 @@ def _resolve_beta(mt5_conn, win_symbol, override):
     return DEFAULT_BETA, BETA_NOTE
 
 
-def candidates(df, spot, side, max_dte, top):
-    """Option legs that could carry the hedge, nearest the money first."""
+DELTA_MIN = 0.02
+DELTA_MAX = 0.75
+
+
+def candidates(df, spot, side, max_dte, top,
+               delta_min=DELTA_MIN, delta_max=DELTA_MAX):
+    """Option legs that could carry the hedge, nearest the money first.
+
+    Only legs with ``delta_min <= |delta| <= delta_max`` are considered, so by
+    default the band is -0.75 to +0.75 across puts and calls.
+
+    The upper bound matters more than it looks. A deep in-the-money option has
+    |delta| approaching 1 and almost no gamma, so it hedges like stock while
+    costing option spread, and on B3 those strikes are the thin ones. The
+    sizing arithmetic would happily pick one, because fewer shares are needed
+    at a higher delta and the residual looks tidier. The lower bound keeps the
+    share count finite: delta near zero needs an unbounded position.
+    """
     tipo = "PUT" if side == "put" else "CALL"
+    d = df["Delta"].abs()
     c = df[(df["Tipo"].str.upper() == tipo) & (df["DTE"] > 0)
-           & (df["DTE"] <= max_dte) & (df["Delta"].abs() > 0.02)].copy()
+           & (df["DTE"] <= max_dte)
+           & (d >= delta_min) & (d <= delta_max)].copy()
     if c.empty:
         return c
     c["dist"] = (c["Strike"] - spot).abs()
@@ -140,6 +158,11 @@ def main(argv=None):
     ap.add_argument("--beta", type=float, default=None, help="override the Kalman beta")
     ap.add_argument("--max-dte", type=int, default=60, help="furthest expiry to consider")
     ap.add_argument("--top", type=int, default=6, help="candidate strikes to show")
+    ap.add_argument("--max-delta", type=float, default=DELTA_MAX,
+                    help="widest |delta| to consider (default 0.75: deep ITM "
+                         "hedges like stock and is thin on B3)")
+    ap.add_argument("--min-delta", type=float, default=DELTA_MIN,
+                    help="narrowest |delta| to consider (default 0.02)")
     ap.add_argument("--lot-size", type=int, default=DEFAULT_LOT_SIZE,
                     help="shares per option lot (0 to size in shares)")
     ap.add_argument("--oi-source", default=None, help="b3 | rtd (default: constants)")
@@ -184,6 +207,10 @@ def main(argv=None):
         print(f"beta         {beta:.4f}   ({beta_src})")
         print(f"position     {a.contracts:g} {'SHORT' if a.short else 'LONG'} "
               f"{win_symbol}, hedging with {side.upper()}s")
+        if side == "put":
+            print(f"delta band   -{a.max_delta:.2f} to -{a.min_delta:.2f}")
+        else:
+            print(f"delta band   +{a.min_delta:.2f} to +{a.max_delta:.2f}")
         print()
         print(f"=> the futures leg moves R${futures_delta:,.2f} "
               f"per R$1 move in BOVA11. That is what the options must offset.")
@@ -195,10 +222,20 @@ def main(argv=None):
                   f"against a stale denominator, so every size below is off by "
                   f"however far BOVA11 has moved since.")
 
-        cands = candidates(df, px["bova"], side, a.max_dte, a.top)
+        cands = candidates(df, px["bova"], side, a.max_dte, a.top,
+                           a.min_delta, a.max_delta)
         if cands.empty:
-            print(f"\n[X] no {side} legs with DTE <= {a.max_dte} and a usable delta")
+            print(f"\n[X] no {side} legs with DTE <= {a.max_dte} and "
+                  f"{a.min_delta:.2f} <= |delta| <= {a.max_delta:.2f}")
             return 2
+
+        tipo = "PUT" if side == "put" else "CALL"
+        in_side = df[(df["Tipo"].str.upper() == tipo) & (df["DTE"] > 0)
+                     & (df["DTE"] <= a.max_dte)]
+        excluded = int((in_side["Delta"].abs() > a.max_delta).sum())
+        if excluded:
+            print(f"             ({excluded} deeper leg(s) past |delta| "
+                  f"{a.max_delta:.2f} left out)")
 
         t = size_table(cands, futures_delta, a.lot_size)
         print()
