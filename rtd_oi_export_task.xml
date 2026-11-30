@@ -1,10 +1,15 @@
 <?xml version="1.0" encoding="UTF-16"?>
 <!--
-  Task Scheduler template: run the RTD OI exporter every 5 minutes during
-  B3 trading hours (10:00-17:30 BRT, Mon-Fri).
+  Task Scheduler template: run the RTD OI exporter hourly during B3 trading
+  hours (10:00-17:00 BRT, Mon-Fri). Change Interval below for another cadence.
 
   Import with:
-    schtasks /Create /TN "GEX\RTD_OI_Export" /XML rtd_oi_export_task.xml /F
+    powershell -ExecutionPolicy Bypass -File register_rtd_task.ps1
+
+  That script substitutes REPLACE_USER and converts the file to UTF-16, which
+  schtasks requires; it rejects UTF-8 with "unable to switch the encoding"
+  and a UTF-8 BOM with "incorrect document syntax". The template is kept as
+  plain text so it stays readable in diffs.
 
   Before importing:
     1. Replace REPLACE_USER with the interactive Windows account (e.g. PC\degod).
@@ -26,7 +31,9 @@
       <StartBoundary>2026-04-25T10:00:00</StartBoundary>
       <EndBoundary>2099-12-31T17:30:00</EndBoundary>
       <Repetition>
-        <Interval>PT5M</Interval>
+        <!-- Hourly: 10:00 through 17:00, eight runs. PT5M for five-minutely.
+             Duration caps the repetition, so the last fire is 17:00. -->
+        <Interval>PT1H</Interval>
         <Duration>PT7H30M</Duration>
         <StopAtDurationEnd>true</StopAtDurationEnd>
       </Repetition>
@@ -72,7 +79,7 @@
   <Actions Context="Author">
     <Exec>
       <Command>cmd.exe</Command>
-      <Arguments>/c "%USERPROFILE%\AppData\Roaming\MetaQuotes\Terminal\6C3C6A11D1C3791DD4DBF45421BF8028\MQL5\Scripts\GEX_Analytics_options_futures\export_rtd_oi_from_excel.bat" "%USERPROFILE%\AppData\Roaming\MetaQuotes\Terminal\6C3C6A11D1C3791DD4DBF45421BF8028\MQL5\Scripts\GEX_Analytics_options_futures\RTD_OI_BOVA11_from_B3.xlsx" RTD_OI 10</Arguments>
+      <Arguments>/c ""%USERPROFILE%\AppData\Roaming\MetaQuotes\Terminal\6C3C6A11D1C3791DD4DBF45421BF8028\MQL5\Scripts\GEX_Analytics_options_futures\export_rtd_oi_from_excel.bat" "%USERPROFILE%\AppData\Roaming\MetaQuotes\Terminal\6C3C6A11D1C3791DD4DBF45421BF8028\MQL5\Scripts\GEX_Analytics_options_futures\RTD_OI_BOVA11_from_B3.xlsx" RTD_OI 10 &gt;&gt; "%USERPROFILE%\AppData\Roaming\MetaQuotes\Terminal\6C3C6A11D1C3791DD4DBF45421BF8028\MQL5\Scripts\GEX_Analytics_options_futures\logs\rtd_task.log" 2&gt;&amp;1"</Arguments>
       <WorkingDirectory>%USERPROFILE%\AppData\Roaming\MetaQuotes\Terminal\6C3C6A11D1C3791DD4DBF45421BF8028\MQL5\Scripts\GEX_Analytics_options_futures</WorkingDirectory>
     </Exec>
   </Actions>
