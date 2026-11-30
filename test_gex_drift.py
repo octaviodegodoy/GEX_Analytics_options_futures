@@ -132,5 +132,77 @@ check("raw export archived", meta.get("chain"), "2026-11-28_rtd_csv_chain.csv")
 check("archive exists", os.path.exists(os.path.join(snap, meta["chain"])), True)
 
 shutil.rmtree(tmp, ignore_errors=True)
+
+# --------------------------------------------------------- OI source guard
+TWO_SIDED = ("Ativo;Volume;C. Abertos;Bid;Ask;Strike;Bid;Ask;C. Abertos;Volume;Ativo\n"
+             "BOVAL174W1;3.84M;4M;0;0;174.00;0;0;318k;679k;BOVAX174W1\n")
+LONG_RTD = "Asset,Strike,Cont. Abertos\nBOVAL174W1,174,4367464\n"
+LONG_OTHER = "ticker,oi\nBOVAL174W1,4367464\n"
+
+
+def write_chain(dirpath, name, text):
+    p = os.path.join(dirpath, name)
+    with open(p, "w", encoding="latin-1") as fh:
+        fh.write(text)
+    return p
+
+
+print("\n9. the source is named from the chain's layout, not its contents")
+td = tempfile.mkdtemp()
+check("two-sided export", gd.classify_chain(write_chain(td, "hand.csv", TWO_SIDED)),
+      gd.SOURCE_PROFIT_EXPORT)
+check("RTD loop long csv", gd.classify_chain(write_chain(td, "loop.csv", LONG_RTD)),
+      gd.SOURCE_RTD_LOOP)
+check("some other long csv", gd.classify_chain(write_chain(td, "other.csv", LONG_OTHER)),
+      gd.SOURCE_OTHER)
+check("no chain at all means COTAHIST", gd.classify_chain(None), gd.SOURCE_B3)
+check("missing file means COTAHIST",
+      gd.classify_chain(os.path.join(td, "nope.csv")), gd.SOURCE_B3)
+# two pulls from the same feed differ in content but are the SAME source
+other_pull = write_chain(td, "loop2.csv",
+                         "Asset,Strike,Cont. Abertos\nBOVAL174W1,174,9999999\n")
+check("a different pull is still the same source",
+      gd.classify_chain(other_pull), gd.SOURCE_RTD_LOOP)
+
+print("\n10. a source switch is refused, not reported as repositioning")
+snap = os.path.join(td, "snapshots")
+out = os.path.join(td, "hist.csv")
+gd.write_snapshot(legs(BASE_SIZES), 174.0, "RTD_CSV", date="2026-11-26", snap_dir=snap,
+                  chain_path=write_chain(td, "c_hand.csv", TWO_SIDED))
+gd.write_snapshot(legs(shifted), 174.0, "RTD_CSV", date="2026-11-27", snap_dir=snap,
+                  chain_path=write_chain(td, "c_loop.csv", LONG_RTD))
+h = gd.update_history(snap_dir=snap, out_csv=out)
+check("no comparison across sources", len(h), 0)
+check("and no history file is left behind", os.path.exists(out), False)
+
+print("\n11. two snapshots from the same feed still pair")
+snap2 = os.path.join(td, "snapshots2")
+gd.write_snapshot(legs(BASE_SIZES), 174.0, "RTD_CSV", date="2026-11-26", snap_dir=snap2,
+                  chain_path=write_chain(td, "d1.csv", LONG_RTD))
+gd.write_snapshot(legs(shifted), 174.0, "RTD_CSV", date="2026-11-27", snap_dir=snap2,
+                  chain_path=other_pull)
+h2 = gd.update_history(snap_dir=snap2, out_csv=os.path.join(td, "hist2.csv"))
+check("same feed compares", len(h2), 1)
+check("and it found the OI move", bool(h2["oi_driven_pct"].iloc[0] != 0), True)
+
+print("\n12. the source is recorded, and recovered for older snapshots")
+meta = json.load(open(os.path.join(snap2, "2026-11-26_rtd_csv.json"), encoding="utf-8"))
+check("recorded on write", meta.get("oi_source"), gd.SOURCE_RTD_LOOP)
+check("source file noted", meta.get("oi_source_file"), "d1.csv")
+# strip it, as a snapshot written before this existed would be
+meta.pop("oi_source")
+json.dump(meta, open(os.path.join(snap2, "2026-11-26_rtd_csv.json"), "w", encoding="utf-8"))
+recovered = [s for s in gd.load_snapshots(snap2) if s["date"] == "2026-11-26"][0]
+check("recovered from the archived chain", recovered["oi_source"], gd.SOURCE_RTD_LOOP)
+
+print("\n13. a stale history is removed when nothing is comparable any more")
+stale = os.path.join(td, "stale.csv")
+with open(stale, "w", encoding="utf-8") as fh:
+    fh.write("from_date,to_date,oi_driven_pct\n2026-11-28,2026-11-30,0.075\n")
+gd.update_history(snap_dir=snap, out_csv=stale)
+check("the old row does not survive", os.path.exists(stale), False)
+
+shutil.rmtree(td, ignore_errors=True)
+
 print("\n" + ("ALL PASS" if not fails else "FAILURES: " + ", ".join(fails)))
 sys.exit(1 if fails else 0)

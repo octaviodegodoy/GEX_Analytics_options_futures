@@ -26,6 +26,7 @@ fake "OI-driven" move on the day you switched sources.
 """
 import json
 import os
+import re
 import shutil
 from datetime import datetime
 
@@ -41,6 +42,36 @@ SNAP_DIR = os.path.join(SCRIPT_DIR, "snapshots")
 HISTORY_CSV = os.path.join(SCRIPT_DIR, "drift_history.csv")
 
 _LEG_COLS = ["Ticker", "Tipo", "Strike", "Tit.", "IV", "DTE", "Expiration"]
+
+# Where a snapshot's open interest came from. Not a content hash -- consecutive
+# pulls from the same feed differ on purpose. This identifies the *feed*, so a
+# switch between feeds is never mistaken for the market repositioning.
+SOURCE_B3 = "b3_history"          # COTAHIST traded quantity, no external file
+SOURCE_PROFIT_EXPORT = "profit_export"   # two-sided hand export from Profit Pro
+SOURCE_RTD_LOOP = "rtd_loop"      # long CSV from the Excel RTD task
+SOURCE_OTHER = "external_long"    # some other long ticker,oi file
+
+
+def classify_chain(chain_path) -> str:
+    """Name the kind of OI source a chain file represents."""
+    if not chain_path or not os.path.exists(chain_path):
+        return SOURCE_B3
+    try:
+        from rtd_chain_loader import looks_like_rtd_chain
+        if looks_like_rtd_chain(chain_path):
+            return SOURCE_PROFIT_EXPORT
+    except ImportError:
+        pass
+    try:
+        with open(chain_path, encoding="latin-1") as fh:
+            header = fh.readline().lower()
+    except OSError:
+        return SOURCE_OTHER
+    compact = re.sub(r"[^a-z0-9,;]", "", header)
+    if "abertos" in compact and ("asset" in compact or "ativo" in compact):
+        return SOURCE_RTD_LOOP
+    return SOURCE_OTHER
+
 
 
 # ---------------------------------------------------------------- snapshots
@@ -68,6 +99,8 @@ def write_snapshot(df, spot, oi_mode, weight_label=None, date=None,
 
     meta = {"date": day, "spot": float(spot), "oi_mode": mode,
             "weight_label": weight_label or "",
+            "oi_source": classify_chain(chain_path),
+            "oi_source_file": os.path.basename(chain_path) if chain_path else "",
             "written": datetime.now().isoformat(timespec="seconds")}
     if chain_path and os.path.exists(chain_path):
         archived = os.path.join(snap_dir, stem + "_chain.csv")
@@ -97,8 +130,15 @@ def load_snapshots(snap_dir=None):
         if legs.empty:
             continue
         legs["Expiration"] = pd.to_datetime(legs["Expiration"]).dt.strftime("%Y-%m-%d")
+        # Snapshots written before oi_source existed still archived their
+        # chain, so the source can be recovered from that rather than lost.
+        source = meta.get("oi_source")
+        if not source:
+            archived = meta.get("chain")
+            source = classify_chain(os.path.join(snap_dir, archived) if archived else None)
         out.append({"stem": stem, "date": meta["date"], "spot": float(meta["spot"]),
                     "oi_mode": meta.get("oi_mode", ""), "legs": legs,
+                    "oi_source": source,
                     "weight_label": meta.get("weight_label", "")})
     out.sort(key=lambda s: (s["date"], s["stem"]))
     return out
@@ -217,6 +257,7 @@ def update_history(snap_dir=None, out_csv=None):
     """
     snaps = load_snapshots(snap_dir)
     rows = []
+    skipped = []
     by_mode = {}
     for s in snaps:
         by_mode.setdefault(s["oi_mode"], []).append(s)
@@ -224,15 +265,32 @@ def update_history(snap_dir=None, out_csv=None):
         for a, b in zip(series[:-1], series[1:]):
             if a["date"] == b["date"]:
                 continue
+            if a.get("oi_source") != b.get("oi_source"):
+                # Different feeds disagree on most series, so this would be
+                # reported as repositioning that never happened.
+                skipped.append((a["date"], b["date"],
+                                a.get("oi_source"), b.get("oi_source")))
+                continue
             shared = sorted(set(a["legs"]["Expiration"]) & set(b["legs"]["Expiration"]))
             for expiry in shared:
                 row = drift(a, b, expiry)
                 if row:
                     rows.append(row)
+    for d0, d1, s0, s1 in skipped:
+        print(f"[!] {d0} -> {d1} not compared: OI source changed "
+              f"({s0} -> {s1}). Different feeds disagree on most series, so "
+              f"the difference is not repositioning.")
+    path = out_csv or HISTORY_CSV
     hist = pd.DataFrame(rows)
     if not hist.empty:
         hist = hist.sort_values(["to_date", "expiry"]).reset_index(drop=True)
-        hist.to_csv(out_csv or HISTORY_CSV, index=False)
+        hist.to_csv(path, index=False)
+    elif os.path.exists(path):
+        # A history that just became empty means the rows it held are no longer
+        # considered comparable. Leaving them on disk would keep publishing a
+        # result this function has decided it cannot stand behind.
+        os.remove(path)
+        print(f"[!] removed {os.path.basename(path)}: no comparable pairs remain")
     return hist
 
 
