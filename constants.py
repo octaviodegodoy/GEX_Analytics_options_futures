@@ -78,10 +78,19 @@ FUTURES_ROLL_BUFFER_HOURS = 24    # Skip contracts expiring within this many hou
 #                  (the "C. Abertos" columns), read by rtd_chain_loader.
 # The two give materially different walls and gamma flips, so the reports
 # always print which one produced the numbers.
-GEX_OI_SOURCE = "B3_HISTORY"
-GEX_RTD_CHAIN_PATH = os.path.join(
-    os.environ.get("APPDATA", ""), "MetaQuotes", "Terminal", "Common",
-    "Files", "bova11_options_chain.csv")
+GEX_OI_SOURCE = "RTD_CSV"
+
+# Two levels up from this folder is the MQL5 root, so the path follows the
+# terminal it lives in rather than hard-coding an install id -- the same way
+# export_rtd_oi_from_excel.ps1 resolves its output.
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_MQL5_ROOT = os.path.dirname(os.path.dirname(_SCRIPT_DIR))
+
+# Written every 5 minutes by the RTD export task (GEX\RTD_OI_Export), so it is
+# the freshest open interest available. The hand export from Profit Pro,
+# Common/Files/bova11_options_chain.csv, is still readable -- load_external_oi
+# sniffs either layout -- and is the fallback if the loop is not running.
+GEX_RTD_CHAIN_PATH = os.path.join(_MQL5_ROOT, "Files", "RTD_OI.csv")
 
 # --- Walls export for the MT5 indicator ------------------------------------
 # After each run, publish the levels where Indicators/GexWallCVD.mq5 can read
