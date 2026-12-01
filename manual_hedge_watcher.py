@@ -7,13 +7,18 @@ buys BOVA11 options against each one, the same way the GEX monitor hedges its
 own orders: puts for a long, calls for a short, chosen by hedge_calc
 (tradeable at XP, |delta| 0.02..0.75, cheapest spread, sized by volume step).
 
+From MT5: drag manual_hedge_watcher from the Navigator (Scripts) onto any
+chart. Its messages appear in the Toolbox's Experts tab; remove the script from
+the chart to stop it. Settings come from constants.py, since MT5 passes no flags.
+
+From a terminal:
     python manual_hedge_watcher.py               # hedge new manual WIN positions
     python manual_hedge_watcher.py --dry-run     # log what it would do, send nothing
     python manual_hedge_watcher.py --include-existing
 
-Sends orders only while constants.GEX_DELTA_NEUTRAL_HEDGE is True. Stop with
-Ctrl+C; legs already bought stay open and are picked up again on restart from
-manual_hedge_state.json.
+constants.GEX_DELTA_NEUTRAL_HEDGE is the on switch: while it is False this is
+always a dry run. Legs already bought stay open when it stops and are picked up
+again on restart from manual_hedge_state.json.
 
 Life of one position:
   * you open it        -> the leg is planned and bought (fill-or-kill)
@@ -39,7 +44,7 @@ import gex_hedge
 from constants import (
     GEX_DELTA_NEUTRAL_HEDGE, GEX_MANUAL_HEDGE_MAGIC, GEX_MANUAL_HEDGE_MAGICS,
     GEX_MANUAL_HEDGE_ON_FAIL, GEX_MANUAL_HEDGE_RETRY_S, GEX_MANUAL_HEDGE_POLL_S,
-    GEX_ORDER_DEVIATION,
+    GEX_ORDER_DEVIATION, GEX_MANUAL_HEDGE_INCLUDE_EXISTING,
 )
 
 STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -238,24 +243,38 @@ class ManualHedger:
             self._save()
 
 
-def main(argv=None):
+def options(argv=None):
+    """Parse the command line. ``dry_run`` is forced on while hedging is off."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dry-run", action="store_true",
                     help="plan and log, send no orders, write no state")
     ap.add_argument("--include-existing", action="store_true",
+                    default=GEX_MANUAL_HEDGE_INCLUDE_EXISTING,
                     help="also hedge manual WIN positions open at start")
     ap.add_argument("--on-fail", choices=("warn", "close"),
                     default=GEX_MANUAL_HEDGE_ON_FAIL,
                     help="when no leg can be bought (default from constants)")
     ap.add_argument("--poll", type=float, default=GEX_MANUAL_HEDGE_POLL_S,
                     help="seconds between checks")
-    a = ap.parse_args(argv)
+    # MT5 starts a Python script with the chart's symbol and period as extra
+    # arguments (e.g. "EURUSD 5"). The watcher reads positions, not the chart,
+    # so those are dropped rather than rejected.
+    a, extra = ap.parse_known_args(argv)
+    unknown = [x for x in extra if x.startswith("-")]
+    if unknown:
+        ap.error(f"unrecognized arguments: {' '.join(unknown)}")
 
-    if not GEX_DELTA_NEUTRAL_HEDGE and not a.dry_run:
-        print("[X] GEX_DELTA_NEUTRAL_HEDGE is False in constants.py, so this sends "
-              "nothing. Set it to True, or run with --dry-run to see what it would do.")
-        return 2
+    a.forced_dry_run = not GEX_DELTA_NEUTRAL_HEDGE and not a.dry_run
+    a.dry_run = a.dry_run or not GEX_DELTA_NEUTRAL_HEDGE
+    return a
+
+
+def main(argv=None):
+    a = options(argv)
+    if a.forced_dry_run:
+        _say("GEX_DELTA_NEUTRAL_HEDGE is False in constants.py: DRY RUN, nothing "
+             "is sent. Set it to True to hedge for real.")
 
     import MetaTrader5 as mt5
     if not mt5.initialize():
@@ -267,6 +286,8 @@ def main(argv=None):
     _say(f"watching manual WIN positions (magic {GEX_MANUAL_HEDGE_MAGICS}) every "
          f"{a.poll:g}s; legs use magic {GEX_MANUAL_HEDGE_MAGIC}; on fail: {a.on_fail}"
          + ("; DRY RUN, nothing is sent" if a.dry_run else ""))
+    if h.include_existing:
+        _say("positions already open will be hedged too (include existing)")
     try:
         while True:
             try:

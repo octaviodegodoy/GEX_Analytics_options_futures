@@ -272,9 +272,24 @@ check("and its leg is sold when you close", legs(m), [])
 print("\n15. the monitor's reconcile cannot close a manual leg")
 check("different magics", constants.GEX_MANUAL_HEDGE_MAGIC != constants.GEX_HEDGE_MAGIC_NUMBER, True)
 
-print("\n16. refuses to send while GEX_DELTA_NEUTRAL_HEDGE is False")
-if not constants.GEX_DELTA_NEUTRAL_HEDGE:
-    check("exit code 2 without --dry-run", mw.main([]), 2)
+print("\n16. GEX_DELTA_NEUTRAL_HEDGE is the switch: off means a dry run")
+o = mw.options([])
+check("dry run unless hedging is on", o.dry_run, not constants.GEX_DELTA_NEUTRAL_HEDGE)
+check("--dry-run always wins", mw.options(["--dry-run"]).dry_run, True)
+check("include-existing defaults from constants", o.include_existing,
+      constants.GEX_MANUAL_HEDGE_INCLUDE_EXISTING)
+check("--include-existing turns it on",
+      mw.options(["--include-existing"]).include_existing, True)
+check("on-fail from constants", o.on_fail, constants.GEX_MANUAL_HEDGE_ON_FAIL)
+
+print("\n17. the chart arguments MT5 adds are ignored, real typos are not")
+check("'EURUSD 5' accepted", mw.options(["EURUSD", "5"]).poll,
+      constants.GEX_MANUAL_HEDGE_POLL_S)
+try:
+    mw.options(["--dryrun"])
+    check("--dryrun rejected", "no error", "SystemExit")
+except SystemExit:
+    check("--dryrun rejected", "SystemExit", "SystemExit")
 
 print("\n" + ("ALL PASS" if not fails else "FAILURES: " + ", ".join(fails)))
 sys.exit(1 if fails else 0)

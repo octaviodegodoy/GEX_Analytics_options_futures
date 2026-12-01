@@ -7,7 +7,7 @@ GEX_MAGIC_NUMBER = 345347          # Separate magic for GEX pending orders
 CALL_OPTION = 0
 UNIX_DAYS_IN_SECONDS = 60*60*24
 MIN_DAYS_TO_EXPIRY = 35*UNIX_DAYS_IN_SECONDS # 45 days in seconds
-ASSET_SYMBOL = ["SIMH3","ROXO34","BOVA11","BBAS3"] # "GOAU4", "BBAS3", "BRAV3", "ITUB4", "BBDC4", "MGLU3", "RAIZ4"
+ASSET_SYMBOL = ["SIMH3","PCAR3","ROXO34","BOVA11","BBAS3"] # "GOAU4", "BBAS3", "BRAV3", "ITUB4", "BBDC4", "MGLU3", "RAIZ4"
 PLOT_GEX = True  # Set to False to skip all GEX chart generation
 
 # --- TRADING MODE SELECTOR ---
@@ -134,17 +134,21 @@ GEX_HEDGE_UNWIND_ON_FAIL = True     # close the WIN order if its hedge does not 
 
 # --- Hedging WIN orders placed by hand ---------------------------------------
 # manual_hedge_watcher.py applies the same hedge to WIN positions you open from
-# the MT5 window (magic 0), while GEX_DELTA_NEUTRAL_HEDGE is True. It has to be
-# running: python manual_hedge_watcher.py  (add --dry-run to log without sending).
+# the MT5 window (magic 0). It has to be running: drag it from the Navigator
+# (Scripts) onto any chart, or run  python manual_hedge_watcher.py.
+# GEX_DELTA_NEUTRAL_HEDGE is its on switch: while it is False the watcher only
+# logs what it would buy (a dry run); set it True to send the option orders.
+# It does not depend on GEX_SEND_ORDERS or GEX_MONITOR_ENABLED.
 # Your order is already filled when the watcher sees it, so it cannot refuse to
 # send it; if no acceptable leg exists or the leg does not fill:
 #   "warn"  - keep your position, log it as UNHEDGED, retry every RETRY_S seconds
 #   "close" - close your WIN position
 # Legs are sold when you close the WIN position, and trimmed in proportion when
 # you close part of it. Positions already open when the watcher starts are left
-# alone unless it is started with --include-existing.
+# alone unless GEX_MANUAL_HEDGE_INCLUDE_EXISTING (or --include-existing).
 GEX_MANUAL_HEDGE_MAGIC = 345349     # own magic: the monitor never closes these legs
 GEX_MANUAL_HEDGE_MAGICS = (0,)      # WIN positions with these magics count as manual
 GEX_MANUAL_HEDGE_ON_FAIL = "warn"   # "warn" or "close"
 GEX_MANUAL_HEDGE_RETRY_S = 60       # seconds between attempts on an unhedged position
 GEX_MANUAL_HEDGE_POLL_S = 2         # how often the watcher checks positions
+GEX_MANUAL_HEDGE_INCLUDE_EXISTING = False  # also hedge positions open at start
